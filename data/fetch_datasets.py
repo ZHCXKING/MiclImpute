@@ -37,18 +37,32 @@ UCI_DATASETS = {
     "Spam": (94, "binary", "垃圾邮件识别"),
 }
 
-# 整数编码类别变量的显式覆盖（如信用卡数据中的性别、教育程度等整数类别）
+# 整数编码或特殊类型类别变量的显式覆盖（如信用卡数据中的性别、教育程度，以及 Bank 中 UCI 标记为 Date 的月份字符串 month）
 CATEGORICAL_OVERRIDES = {
     "Credit": ["X2", "X3", "X4", "X6", "X7", "X8", "X9", "X10", "X11"],
     "Heart": ["sex", "cp", "fbs", "restecg", "exang", "slope", "ca", "thal"],
     "Australian": ["A1", "A4", "A5", "A6", "A8", "A9", "A11", "A12"],
+    "Bank": ["month"],
 }
+
+# %%
+def fetch_with_retry(uci_id: int, max_retries: int = 5):
+    """带重试机制的 UCI 数据集获取（应对 UCI 服务端连接池偶尔超时）"""
+    import time
+    for attempt in range(1, max_retries + 1):
+        try:
+            return fetch_ucirepo(id=uci_id)
+        except Exception as exc:
+            if attempt == max_retries:
+                raise
+            print(f"  [重试 {attempt}/{max_retries}] 获取 UCI ID={uci_id} 失败 ({exc})，2 秒后重试...")
+            time.sleep(2)
 
 # %%
 def download_dataset(name: str, uci_id: int, task: str, description: str, data_root: Path):
     """下载并处理单个数据集"""
     print(f"[{name}] 正在获取 UCI ID={uci_id} ...")
-    dataset = fetch_ucirepo(id=uci_id)
+    dataset = fetch_with_retry(uci_id)
     X = dataset.data.features.copy()
     
     # 读取目标变量
@@ -80,6 +94,9 @@ def download_dataset(name: str, uci_id: int, task: str, description: str, data_r
                 y_str = y.astype(str).str.strip().str.rstrip('.')
                 codes, uniques = pd.factorize(y_str, sort=True)
                 y = pd.Series(codes, name=target_name)
+            # 若任务定义为二分类（如 Heart 数据集原始标签为 0..4，0=健康，1..4=患病），统一规范为 0/1 二分类
+            if task == "binary" and y.nunique() > 2:
+                y = pd.Series((y > 0).astype("int64"), index=y.index, name=target_name)
             target_n_classes = int(y.nunique())
         else:
             y = pd.to_numeric(y, errors="coerce").astype("float64")

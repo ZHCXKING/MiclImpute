@@ -6,7 +6,11 @@ dependencies = [
     "numpy>=2.5.4",
     "pandas>=3.1.1",
     "pyarrow>=26.0.1",
+    "scikit-learn>=1.8.0",
+    "scipy>=1.17.1",
+    "scipy-stubs~=1.18.1",
     "torch>=2.14.1",
+    "tqdm>=4.66.0",
     "ucimlrepo>=0.0.7",
 ]
 
@@ -16,3 +20,4 @@ torch = { index = "pytorch-cu126" }
 [[tool.uv.index]]
 name = "pytorch-cu126"
 url = "https://download.pytorch.org/whl/cu126"
+explicit = true

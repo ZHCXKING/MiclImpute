@@ -6,13 +6,13 @@
     "description": "银行营销认购预测",
     "size_category": "large",
     "n_samples": 45211,
-    "n_samples_complete": 0,
+    "n_samples_complete": 7842,
     "n_features": 16,
-    "n_categorical": 8,
-    "n_numerical": 8,
-    "n_missing": 97335,
-    "missing_rate": 0.13455657915109154,
-    "missing_cols": 5,
+    "n_categorical": 9,
+    "n_numerical": 7,
+    "n_missing": 52124,
+    "missing_rate": 0.07205657915109155,
+    "missing_cols": 4,
     "categorical": [
         "job",
         "marital",
@@ -21,6 +21,7 @@
         "housing",
         "loan",
         "contact",
+        "month",
         "poutcome"
     ],
     "categorical_cardinalities": {
@@ -31,13 +32,13 @@
         "housing": 2,
         "loan": 2,
         "contact": 2,
+        "month": 12,
         "poutcome": 3
     },
     "numerical": [
         "age",
         "balance",
         "day_of_week",
-        "month",
         "duration",
         "campaign",
         "pdays",
@@ -90,8 +91,7 @@
                     "computer_representation": "Float"
                 },
                 "month": {
-                    "sdtype": "numerical",
-                    "computer_representation": "Float"
+                    "sdtype": "categorical"
                 },
                 "duration": {
                     "sdtype": "numerical",
