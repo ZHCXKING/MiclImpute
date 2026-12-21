@@ -10,10 +10,12 @@ from __future__ import annotations
 from typing import Any, List
 
 from .base import BaseImputer
+from .diffputer import DiffPuterImputer
 from .gain import GAINImputer
 from .knn import KNNImputer
 from .mice import MICEImputer
 from .miwae import MIWAEImputer
+from .missddim import MissDDIMImputer
 from .ot import OTImputer
 from .remasker import ReMaskerImputer
 from .simple import MeanImputer, MedianImputer, ModeImputer, ZeroImputer
@@ -30,6 +32,8 @@ BASELINES: List[str] = [
     "MIWAE",
     "OTImpute",
     "ReMasker",
+    "DiffPuter",
+    "MissDDIM",
 ]
 
 
@@ -72,6 +76,10 @@ def get_imputer(name: str, seed: int = 42, **params: Any):
         return OTImputer(seed=seed, **params)
     elif key == "REMASKER":
         return ReMaskerImputer(seed=seed, **params)
+    elif key == "DIFFPUTER":
+        return DiffPuterImputer(seed=seed, **params)
+    elif key == "MISSDDIM":
+        return MissDDIMImputer(seed=seed, **params)
     elif key in ("MICL", "MICLIMPUTER"):
         from .micl import MICLImputer  # 延迟导入主模型
 
@@ -92,6 +100,8 @@ __all__ = [
     "MIWAEImputer",
     "OTImputer",
     "ReMaskerImputer",
+    "DiffPuterImputer",
+    "MissDDIMImputer",
     "BASELINES",
     "get_imputer",
 ]

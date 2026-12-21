@@ -4,6 +4,10 @@
 1. compute_metrics: 仅在 mask_df == True（被掩盖/待评估缺失位置）上计算数值列 NRMSE / MAE 与类别列 Accuracy / F1
 2. evaluate_uncertainty: 评估预测不确定性与真实填补误差的相关性及选择性填补 (Risk-Coverage / Error-Retention)
 3. evaluate_downstream: 评估填补后的数据在下游分类/回归任务上的预测效用 (Downstream Predictive Utility)
+4. compute_distribution_metrics: 分布保真次级指标 —— 数值列归一化 Wasserstein-1 (WD) + 类别列
+   Total Variation (TV), 仅在 mask_df == True 格上, 与 compute_metrics 同口径; 即 ReMasker
+   (ICLR'24) / HyperImpute (ICML'22) 基准家族的 WD 指标; crps_gaussian / crps_from_samples
+   为 CRPS 工具, 供带分布输出能力的填补器 (MICL 不确定性 / 扩散-流多采样基线) 单独调用
 """
 from __future__ import annotations
 
@@ -11,7 +15,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-from scipy.stats import spearmanr
+from scipy.stats import norm, spearmanr, wasserstein_distance
 from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
 from sklearn.metrics import accuracy_score, f1_score, r2_score, roc_auc_score
 
@@ -235,3 +239,98 @@ def evaluate_downstream(
         nrmse = float(np.sqrt(np.mean((y_te - preds) ** 2)) / std)
         r2 = float(r2_score(y_te, preds))
         return {"Downstream_NRMSE": nrmse, "Downstream_R2": r2}
+
+
+# %%
+def compute_distribution_metrics(
+    true_df: pd.DataFrame,
+    imputed_df: pd.DataFrame,
+    mask_df: pd.DataFrame,
+    categorical_cols: Optional[List[str]] = None,
+    numerical_cols: Optional[List[str]] = None,
+) -> Dict[str, float]:
+    """
+    分布保真次级指标 (仅在 mask_df == True 的被掩盖格上, 与 compute_metrics 同口径):
+    - WD: 每个数值列上, 填补值经验分布 vs 真值经验分布的 Wasserstein-1 距离,
+      按真值列 std 归一 (与 NRMSE 同一归一化约定, 跨列可比), 对列取均值;
+      即 ReMasker (ICLR'24) / HyperImpute (ICML'22) 基准中的 WD 指标;
+    - TV: 每个类别列上, 填补值类别直方图 vs 真值类别直方图的 Total Variation
+      (0~1, 越小越好), 对列取均值。
+
+    返回: dict('WD', 'TV') (某类型特征不存在或无被掩盖格时为 np.nan)
+    """
+    cats = list(categorical_cols) if categorical_cols is not None else []
+    nums = list(numerical_cols) if numerical_cols is not None else []
+    if not cats and not nums:
+        for col in true_df.columns:
+            if true_df[col].dtype == object or isinstance(true_df[col].dtype, pd.CategoricalDtype):
+                cats.append(col)
+            else:
+                nums.append(col)
+
+    # 1. 数值列: 归一化 Wasserstein-1
+    wd_list: List[float] = []
+    for col in nums:
+        if col not in true_df.columns or col not in imputed_df.columns or col not in mask_df.columns:
+            continue
+        col_mask = mask_df[col].to_numpy(dtype=bool) & true_df[col].notna().to_numpy(dtype=bool)
+        if col_mask.sum() < 2:
+            continue
+        t = pd.to_numeric(true_df[col], errors="coerce").to_numpy(dtype="float64")[col_mask]
+        p = pd.to_numeric(imputed_df[col], errors="coerce").to_numpy(dtype="float64")[col_mask]
+        if np.isnan(p).any():
+            fill_v = float(np.nanmean(p)) if not np.isnan(p).all() else 0.0
+            p = np.nan_to_num(p, nan=fill_v)
+        std = float(np.std(t, ddof=0))
+        if std < 1e-8:
+            full_std = float(pd.to_numeric(true_df[col], errors="coerce").std(ddof=0))
+            std = full_std if full_std >= 1e-8 else 1.0
+        wd_list.append(float(wasserstein_distance(t, p)) / std)
+
+    # 2. 类别列: Total Variation
+    tv_list: List[float] = []
+    for col in cats:
+        if col not in true_df.columns or col not in imputed_df.columns or col not in mask_df.columns:
+            continue
+        col_mask = mask_df[col].to_numpy(dtype=bool) & true_df[col].notna().to_numpy(dtype=bool)
+        if col_mask.sum() == 0:
+            continue
+        t = true_df[col].iloc[np.where(col_mask)[0]].astype(str).value_counts(normalize=True)
+        p = imputed_df[col].iloc[np.where(col_mask)[0]].astype(str).value_counts(normalize=True)
+        idx = t.index.union(p.index)
+        tv_list.append(float(
+            0.5 * np.abs(t.reindex(idx, fill_value=0.0).to_numpy()
+                         - p.reindex(idx, fill_value=0.0).to_numpy()).sum()))
+
+    return {
+        "WD": float(np.mean(wd_list)) if wd_list else float("nan"),
+        "TV": float(np.mean(tv_list)) if tv_list else float("nan"),
+    }
+
+
+# %%
+def crps_gaussian(y_true, mu, sigma) -> np.ndarray:
+    """高斯预测分布 N(mu, sigma^2) 的 CRPS 闭式解 (逐格, vectorized):
+    CRPS = sigma * [z(2*Phi(z) - 1) + 2*phi(z) - 1/sqrt(pi)],  z = (y - mu) / sigma;
+    sigma -> 0 时退化为 |y - mu| (即逐点预测的 CRPS)。"""
+    y = np.asarray(y_true, dtype="float64")
+    mu = np.asarray(mu, dtype="float64")
+    sd = np.asarray(sigma, dtype="float64")
+    sd = np.where(sd < 1e-12, 1e-12, sd)
+    z = (y - mu) / sd
+    return sd * (z * (2.0 * norm.cdf(z) - 1.0) + 2.0 * norm.pdf(z) - 1.0 / np.sqrt(np.pi))
+
+
+# %%
+def crps_from_samples(y_true, samples) -> np.ndarray:
+    """经验 CRPS (逐格): samples 形状 (n_cells, S) 的多采样填补 (如扩散/流基线);
+    CRPS = E|X - y| - 0.5 * E|X - X'|, 排序法向量化计算;
+    S = 1 时退化为 |x - y| (逐点预测)。"""
+    y = np.asarray(y_true, dtype="float64")
+    s = np.asarray(samples, dtype="float64")
+    n, S = s.shape
+    term1 = np.mean(np.abs(s - y[:, None]), axis=1)
+    ss = np.sort(s, axis=1)
+    w = 2.0 * np.arange(1, S + 1) - S - 1.0  # (S,)
+    pair = 2.0 * (ss * w).sum(axis=1) / float(S * S)  # E|X - X'|
+    return term1 - 0.5 * pair

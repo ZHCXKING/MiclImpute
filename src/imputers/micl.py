@@ -9,9 +9,12 @@ r"""
    类别列 = 单表偏移 Embedding + 共享融合层; Transformer 编码器聚合特征间上下文;
 4. 训练目标:
    - lambda_rec: 观测格二次掩码的重构损失 (数值 MSE + 类别 CE) —— 去噪自监督;
+      (固定概率 mask_ratio 的均匀重掩码);
    - lambda_cons: 原缺失格向视图共识分布的对齐损失, 逐格按 exp(-U) 加权
      (数值列 = 视图聚合锚点, consensus_agg='median' 默认 —— 中位数聚合天然剔除离群视图,
-     消融验证: Spam-MNAR 1.95->1.65 且好场景 F1 反升; 类别列 = 视图经验分布的软目标 CE);
+     消融验证: Spam-MNAR 1.95->1.65 且好场景 F1 反升; 类别列 = 视图经验分布的软目标 CE,
+     默认按双掩码留出法测得的逐列视图可靠度加权 (cat_view_weighting, seed-99 配对
+     验证 dF1 +0.017 / dNRMSE -0.012 且零数据集回退; False 回退均匀 1/K 投票);
      λ_cons 随 epoch 线性退火 lambda_cons -> lambda_cons_end: 先学共识锚点,
      后松开约束让去噪信号精修超越先验 (消融验证: 大小数据集均受益);
      valid_frac 默认 0 —— 小数据上的内切验证早停信号过噪会过早终止退火,
@@ -21,10 +24,9 @@ r"""
    默认视图 view_type='hetero', K=3 (MICE_NB + MICE_RF + KNN): 消融显示轻量 epoch 的
    深度视图 (GAIN/MIWAE@50ep) 会污染数值锚点与类别投票, 异构强视图则在纯数值数据集
    (Letter -0.11 NRMSE) 与混合数据集上稳定收益;
-5. 推理: 对 K 个视图各前向一次 (不重掩码), 缺失格取视图均值/概率平均为填补值;
-   显式屏蔽类别 logit 0 (缺失 token 永不输出);
-6. 不确定性: 缺失数值格 = 跨视图预测 std (乘回原始量纲), 缺失类别格 = 平均预测分布的熵,
-   观测格 = NaN。
+5. 推理: 每视图单次前向、不重掩码; 显式屏蔽类别 logit 0 (缺失 token 永不输出);
+6. 不确定性: 缺失数值格 = 跨视图集成预测 std (乘回原始量纲), 缺失类别格
+   = 平均预测分布的熵, 观测格 = NaN。
 """
 from __future__ import annotations
 
@@ -160,6 +162,9 @@ class MICLImputer:
         lambda_cons_end: float = 0.1,
         lambda_cl: float = 0.1,
         consensus_agg: str = "median",
+        cat_view_weighting: bool = True,
+        holdout_frac: float = 0.25,
+        cat_weight_temp: float = 0.10,
         temperature: float = 0.1,
         lr: float = 1e-3,
         batch_size: int = 256,
@@ -190,6 +195,10 @@ class MICLImputer:
         if consensus_agg not in ("mean", "median"):
             raise ValueError(f"未知 consensus_agg: {consensus_agg}，可选 'mean' 或 'median'")
         self.consensus_agg = consensus_agg
+        self.cat_view_weighting = cat_view_weighting
+        self.holdout_frac = holdout_frac
+        self.cat_weight_temp = cat_weight_temp
+        self.cat_view_w_: Optional[torch.Tensor] = None
         self.temperature = temperature
         self.lr = lr
         self.batch_size = batch_size
@@ -237,6 +246,55 @@ class MICLImputer:
         return X, M, Ut
 
     # %%
+    def _measure_cat_view_weights(self, enc: pd.DataFrame) -> Optional[torch.Tensor]:
+        """双掩码留出法测量各视图在类别列上的逐列可靠度 (仅 cat_view_weighting=True):
+        1. 隐藏每个类别列 holdout_frac 比例的观测格 (置 0 = 缺失 token);
+        2. 临时 ViewGenerator 在双掩码矩阵上重新拟合 (视图未见过留出格真值, 无泄漏);
+        3. 各视图对留出格的预测准确率 a[j, v] -> softmax(a / cat_weight_temp) 成逐列权重;
+        4. 主视图仍拟合于原掩码矩阵, 权重只进入类别共识损失与类别推理聚合。
+        留出准确率含视图拟合的采样噪声, 温度不宜过小 (默认 0.10)。"""
+        rng = np.random.default_rng(self.seed)
+        enc_hold = enc.copy()
+        truth = []
+        for col in self.cat_cols_:
+            pos = self.cols_.index(col)
+            s = enc[col]
+            obs_pos = np.where(s.to_numpy() >= 1)[0]
+            if len(obs_pos) == 0:
+                truth.append((np.array([], dtype=int), np.array([])))
+                continue
+            n_hold = max(1, int(round(len(obs_pos) * self.holdout_frac)))
+            chosen = rng.choice(obs_pos, size=n_hold, replace=False)
+            enc_hold.iloc[chosen, pos] = 0
+            truth.append((chosen, s.to_numpy()[chosen]))
+        vg = ViewGenerator(view_type=self.view_type, K=self.K, seed=self.seed)
+        views_hold, _ = vg.generate(enc_hold, self.cat_cols_, self.num_cols_)
+
+        n_cat = len(self.cat_cols_)
+        acc = np.full((n_cat, self.K), np.nan)
+        for k, col in enumerate(self.cat_cols_):
+            chosen, y_true = truth[k]
+            if len(chosen) == 0:
+                continue
+            col_pos = self.cols_.index(col)
+            for v, view in enumerate(views_hold):
+                y_pred = np.round(view.iloc[chosen, col_pos].to_numpy(dtype=np.float64))
+                acc[k, v] = float(np.mean(y_pred == y_true))
+        w = np.full((n_cat, self.K), 1.0 / self.K, dtype=np.float64)
+        for k in range(n_cat):
+            if np.isnan(acc[k, 0]):
+                continue  # 无留出格的列保持均匀
+            e = np.exp((acc[k] - acc[k].max()) / self.cat_weight_temp)
+            w[k] = e / e.sum()
+        return torch.as_tensor(w, dtype=torch.float32, device=self.device)
+
+    # %%
+    def _draw_remask(self, m: torch.Tensor, gen) -> torch.Tensor:
+        """在观测格上采样固定概率 mask_ratio 的均匀重掩码 (True = 被掩盖), GPU 无同步点"""
+        obs = m.bool()
+        return (torch.rand(m.shape, generator=gen, device=m.device) < self.mask_ratio) & obs
+
+    # %%
     def _weighted_infonce(self, z_list: List[torch.Tensor]) -> torch.Tensor:
         """跨视图方差加权的实例级 InfoNCE: 同一行跨 K 视图为正对, 其余为负对"""
         z = torch.stack(z_list, dim=0)  # (K, B, d)
@@ -270,7 +328,7 @@ class MICLImputer:
 
         for v in range(self.K):
             xv = views[v]
-            rem = (torch.rand(B, D, generator=gen, device=x.device) < self.mask_ratio) & m.bool()
+            rem = self._draw_remask(m, gen)
             x_in = torch.where(rem, torch.zeros_like(xv), xv)
             m_in = torch.where(rem, zero, m)
             num_pred, cat_logits, z = net(x_in, m_in, u)
@@ -283,7 +341,7 @@ class MICLImputer:
                 rec_sum = rec_sum + (diff * sel).sum()
                 rec_cnt = rec_cnt + sel.sum()
                 # 共识: 原缺失格向视图共识对齐, 按 exp(-U) 加权
-                # 聚合方式: mean (默认) 或 median (对离群视图更稳健)
+                # 聚合方式: median (默认, 对离群视图稳健) / mean
                 miss = one[:, pos_num] - m[:, pos_num]
                 agg_v = views[:, :, pos_num]
                 target = (
@@ -300,15 +358,24 @@ class MICLImputer:
                 ce = F.cross_entropy(lg, xv[:, pos_cat].long().reshape(-1), reduction="none")
                 rec_sum = rec_sum + (ce.view(B, net.n_cat) * selc).sum()
                 rec_cnt = rec_cnt + selc.sum()
-                # 类别共识: 视图经验分布的软目标 CE (保留投票份额的校准信息)
+                # 类别共识: 视图经验分布的软目标 CE (保留投票份额的校准信息);
+                # cat_view_weighting=True 时按留出可靠度逐列加权 (softmax 行和为 1)
                 missc = one[:, pos_cat] - m[:, pos_cat]
                 codes_v = views[:, :, pos_cat].long()  # (K, B, n_cat)
                 wcc = torch.exp(-u[:, pos_cat]) * missc
-                ce_soft = sum(
-                    F.cross_entropy(lg, codes_v[vb].reshape(-1), reduction="none")
-                    for vb in range(self.K)
-                ) / self.K
-                cons_sum = cons_sum + (wcc * ce_soft.view(B, net.n_cat)).sum()
+                if self.cat_view_w_ is not None:
+                    ce_stack = torch.stack(
+                        [F.cross_entropy(lg, codes_v[vb].reshape(-1), reduction="none")
+                         for vb in range(self.K)], dim=0,
+                    ).view(self.K, B, net.n_cat)
+                    ce_soft = (ce_stack * self.cat_view_w_.t().view(self.K, 1, net.n_cat)).sum(dim=0)
+                    cons_sum = cons_sum + (wcc * ce_soft).sum()
+                else:
+                    ce_soft = sum(
+                        F.cross_entropy(lg, codes_v[vb].reshape(-1), reduction="none")
+                        for vb in range(self.K)
+                    ) / self.K
+                    cons_sum = cons_sum + (wcc * ce_soft.view(B, net.n_cat)).sum()
                 cons_cnt = cons_cnt + wcc.sum()
 
         loss = self.lambda_rec * rec_sum / rec_cnt.clamp_min(1.0)
@@ -323,6 +390,13 @@ class MICLImputer:
         enc = self._encode_fit(train_mask)
         self.viewgen_ = ViewGenerator(view_type=self.view_type, K=self.K, seed=self.seed)
         views_df, U_df = self.viewgen_.generate(enc, self.cat_cols_, self.num_cols_)
+        # 方案 3 (可选): 双掩码留出法测量类别列逐列视图可靠度 —— 仅类别侧加权,
+        # 数值侧 median 共识保持 v3 已验证的退化鲁棒性不动
+        self.cat_view_w_ = (
+            self._measure_cat_view_weights(enc)
+            if (self.cat_view_weighting and self.cat_cols_)
+            else None
+        )
 
         X, M, U = self._tensors(enc, U_df)
         views = torch.stack(
@@ -337,8 +411,6 @@ class MICLImputer:
         opt = torch.optim.AdamW(self.net_.parameters(), lr=self.lr)
         gen = torch.Generator(device=self.device)
         gen.manual_seed(self.seed)
-
-        # 验证集: 原始矩阵上的重掩码去噪损失 (无视图依赖, u=0)
         # 未显式传入 valid_X 时, 从训练行内切 valid_frac 作早停依据
         if valid_X is not None:
             enc_v = self.coder_.encode(valid_X)
@@ -404,7 +476,7 @@ class MICLImputer:
             for i in range(0, n, self.batch_size):
                 x, m = Xv[i : i + self.batch_size], Mv[i : i + self.batch_size]
                 B, D = x.shape
-                rem = (torch.rand(B, D, generator=gen, device=x.device) < self.mask_ratio) & m.bool()
+                rem = self._draw_remask(m, gen)
                 x_in = torch.where(rem, torch.zeros_like(x), x)
                 m_in = torch.where(rem, torch.zeros_like(m), m)
                 num_pred, cat_logits, _ = net(x_in, m_in, torch.zeros_like(x))
@@ -441,17 +513,33 @@ class MICLImputer:
         n, D = X_t.shape
         miss = M_t < 0.5
 
-        # 逐视图前向, 聚合缺失格预测 (logit 0 与 padding 位由 cat_valid_b 统一屏蔽)
-        num_preds, cat_probs = [], []
+        # 每视图单次前向、不重掩码; 累加一/二阶矩得跨视图均值与逐点 std;
+        # logit 0 与 padding 位由 cat_valid_b 统一屏蔽
+        total = self.K
+        num_sum = num_sq = prob_sum = None
         with torch.no_grad():
             for v in range(self.K):
-                num_pred, cat_logits, _ = net(views[v], M_t, U_t)
-                num_preds.append(num_pred)
-                masked = cat_logits.masked_fill(~net.cat_valid_b, float("-inf"))
-                probs = F.softmax(masked, dim=2)
-                cat_probs.append(probs)
-        num_preds = torch.stack(num_preds)          # (K, n, n_num)
-        mean_probs = torch.stack(cat_probs).mean(dim=0)  # (n, n_cat, V_max)
+                x_in, m_in = views[v], M_t
+                num_pred, cat_logits, _ = net(x_in, m_in, U_t)
+                if net.n_num:
+                    if num_sum is None:
+                        num_sum = torch.zeros_like(num_pred)
+                        num_sq = torch.zeros_like(num_pred)
+                    num_sum = num_sum + num_pred
+                    num_sq = num_sq + num_pred * num_pred
+                if net.n_cat:
+                    probs = F.softmax(cat_logits.masked_fill(~net.cat_valid_b, float("-inf")), dim=2)
+                    if self.cat_view_w_ is not None:
+                        probs = probs * self.cat_view_w_[:, v].view(1, -1, 1)
+                    if prob_sum is None:
+                        prob_sum = torch.zeros_like(probs)
+                    prob_sum = prob_sum + probs
+        fill = std = mean_probs = None
+        if num_sum is not None:
+            fill = num_sum / total
+            std = (num_sq / total - fill * fill).clamp_min(0.0).sqrt()
+        if prob_sum is not None:
+            mean_probs = prob_sum / total  # (n, n_cat, V_max)
 
         # 组装编码空间填补结果 (GPU 聚合, 少量批量 D2H)
         out = enc.copy()
@@ -459,8 +547,8 @@ class MICLImputer:
         if net.n_num:
             pos_num = net.pos_num_b
             miss_num_np = miss[:, pos_num].cpu().numpy()
-            fill_np = num_preds.mean(dim=0).cpu().numpy()
-            std_np = num_preds.std(dim=0).cpu().numpy()
+            fill_np = fill.cpu().numpy()
+            std_np = std.cpu().numpy()
             for j, col in enumerate(self.num_cols_):
                 idx = np.where(miss_num_np[:, j])[0]
                 pos = self.cols_.index(col)

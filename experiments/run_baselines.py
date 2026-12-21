@@ -48,6 +48,7 @@ from src import (
     BASELINES,
     UCI_DATASETS,
     TabularCoder,
+    compute_distribution_metrics,
     compute_metrics,
     evaluate_uncertainty,
     get_imputer,
@@ -64,11 +65,11 @@ QUICK_EPOCHS = 40              # --quick 模式下深度基线的训练 epoch
 SMOKE_EPOCHS = 15              # --smoke 模式下深度基线的训练 epoch
 TRAIN_FRAC = 0.7               # 训练集比例
 SEED_OFFSET_TEST = 9999        # test 侧缺失注入的种子偏移, 保证 train/test 掩码不同
-DEEP_METHODS = {"GAIN", "MIWAE", "OTImpute", "ReMasker", "MICL"}
+DEEP_METHODS = {"GAIN", "MIWAE", "OTImpute", "ReMasker", "DiffPuter", "MissDDIM", "MICL"}
 EXTRA_METHODS = {"Mean", "MissForest", "MICL"}  # BASELINES 之外可选的方法别名
 MICL_NAMES = {"MICL", "MICLIMPUTER"}
-# 结果 CSV 的后补列 (MICL 不确定性校准; 旧文件自动补齐以保证追加对齐)
-_NEW_CSV_COLS = ("unc_spearman_num", "unc_spearman_cat")
+# 结果 CSV 的后补列 (MICL 不确定性校准 + 分布保真次级指标; 旧文件自动补齐以保证追加对齐)
+_NEW_CSV_COLS = ("unc_spearman_num", "unc_spearman_cat", "wd", "tv")
 
 # %%
 def parse_args() -> argparse.Namespace:
@@ -251,25 +252,31 @@ def run_experiments(args: argparse.Namespace) -> pd.DataFrame:
                                 imputed, unc = imp.transform(test_masked, return_uncertainty=True)
                                 metrics = compute_metrics(test_df, imputed, eval_mask, cats, nums)
                                 uq = evaluate_uncertainty(test_df, imputed, unc, eval_mask, cats, nums)
+                                dm = compute_distribution_metrics(test_df, imputed, eval_mask, cats, nums)
                                 row = {**base_row, "status": "ok",
                                        "nrmse": metrics["NRMSE"], "mae": metrics["MAE"],
                                        "accuracy": metrics["Accuracy"], "f1": metrics["F1"],
                                        "epochs": kwargs.get("epochs", ""),
                                        "runtime_s": round(time.time() - t0, 1),
                                        "unc_spearman_num": uq.get("Num_Unc_Spearman", np.nan),
-                                       "unc_spearman_cat": uq.get("Cat_Unc_Spearman", np.nan)}
+                                       "unc_spearman_cat": uq.get("Cat_Unc_Spearman", np.nan),
+                                       "wd": dm.get("WD", np.nan),
+                                       "tv": dm.get("TV", np.nan)}
                             else:
                                 imp = get_imputer(method, seed=seed, **kwargs)
                                 imp.fit(train_enc)
                                 pred_dec = coder.decode(imp.transform(test_enc))
                                 metrics = compute_metrics(test_df, pred_dec, eval_mask, cats, nums)
+                                dm = compute_distribution_metrics(test_df, pred_dec, eval_mask, cats, nums)
                                 row = {**base_row, "status": "ok",
                                        "nrmse": metrics["NRMSE"], "mae": metrics["MAE"],
                                        "accuracy": metrics["Accuracy"], "f1": metrics["F1"],
                                        "epochs": kwargs.get("epochs", ""),
                                        "runtime_s": round(time.time() - t0, 1),
                                        "unc_spearman_num": np.nan,
-                                       "unc_spearman_cat": np.nan}
+                                       "unc_spearman_cat": np.nan,
+                                       "wd": dm.get("WD", np.nan),
+                                       "tv": dm.get("TV", np.nan)}
                             done_keys.add(key)
                         except Exception:
                             row = {**base_row, "status": "error",
@@ -277,7 +284,9 @@ def run_experiments(args: argparse.Namespace) -> pd.DataFrame:
                                    "accuracy": np.nan, "f1": np.nan,
                                    "epochs": "", "runtime_s": round(time.time() - t0, 1),
                                    "unc_spearman_num": np.nan,
-                                   "unc_spearman_cat": np.nan}
+                                   "unc_spearman_cat": np.nan,
+                                   "wd": np.nan,
+                                   "tv": np.nan}
                             traceback.print_exc()
                         append_result(row)
                         print(f"[{dataset:10s} | {mechanism} {ratio:.0%} | seed {seed}] "

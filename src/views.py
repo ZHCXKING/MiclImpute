@@ -4,8 +4,9 @@
 为 MICLImputer 构造 K 个"同一缺失矩阵的不同完整化假设" (先验视图), 并量化视图间分歧:
 
 - view_type='mice': 同一 MICE_NB (贝叶斯岭后验采样) 换 K 个种子 -> K 个链式方程后验完整化 (Rubin 多重插补语义)
-- view_type='hetero': 从 HETERO_METHODS = ['MICE_NB', 'MICE_RF', 'KNN', 'GAIN', 'MIWAE'] 取前 K 个
-  异构填补器 (K <= 5), 深度方法默认用轻量 epoch
+- view_type='hetero': 从 HETERO_METHODS = ['MICE_NB', 'MICE_RF', 'KNN', 'Median', 'GAIN', 'MIWAE'] 取前 K 个
+  异构填补器 (K <= 6; K=4 起含无条件 Median 保险视图 —— 自掩蔽 MNAR 退化注入下,
+  条件均值视图集体有偏时它是最稳的锚点), 深度方法默认用轻量 epoch
 - view_type='bootstrap': K 个同型填补器分别在 K 个行级自助重采样上拟合, 再完整化原矩阵 (模型多样性)
 - view_type='cutmix': 2 个基础完整化按行随机混合 -> K 个行级假设组合
 - view_type='noise': 单一基础完整化对缺失数值格加状态相关高斯扰动 -> K 个噪声视图
@@ -22,7 +23,7 @@ import pandas as pd
 
 from .imputers import get_imputer
 
-HETERO_METHODS: List[str] = ["MICE_NB", "MICE_RF", "KNN", "GAIN", "MIWAE"]
+HETERO_METHODS: List[str] = ["MICE_NB", "MICE_RF", "KNN", "Median", "GAIN", "MIWAE"]
 _DEEP_METHODS = {"GAIN", "MIWAE"}
 VIEW_TYPES = ("mice", "hetero", "bootstrap", "cutmix", "noise")
 

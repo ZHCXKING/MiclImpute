@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MICL v3.1 架构图</title>
+<style>
+  :root {
+    --blue: #3B6EA5; --blue-bg: #EAF2FB;
+    --green: #4E8A4E; --green-bg: #F3F9F3;
+    --gold: #C89214; --gold-bg: #FFF6DF;
+    --red: #B5544B; --red-bg: #FBEDEA;
+    --purple: #7A5FB5; --purple-bg: #F4EFFA;
+    --grey: #555555; --grey-bg: #F0F0F0;
+    --ink: #222222;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 34px 18px 50px;
+    background: #FAFBFC; color: var(--ink);
+    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    display: flex; justify-content: center;
+  }
+  .diagram { width: 100%; max-width: 900px; }
+  h1 { text-align: center; font-size: 27px; margin: 0 0 6px; letter-spacing: .5px; }
+  .subtitle { text-align: center; color: #777777; font-size: 13px; margin: 0 0 30px; }
+
+  .box { border: 1.6px solid; border-radius: 10px; padding: 10px 14px; text-align: center;
+         line-height: 1.6; font-size: 13px; box-shadow: 0 1px 3px rgba(0,0,0,.07);
+         background: #FFFFFF; }
+  .box small { color: #666; font-size: 11px; }
+  .narrow { max-width: 430px; margin: 0 auto; }
+  .wide { width: 100%; }
+  .bold { font-weight: 600; }
+
+  .stage { border: 1.4px solid; border-radius: 12px; padding: 12px 14px 14px;
+           box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+  .stage-title { text-align: center; font-weight: 700; font-size: 13.5px; margin-bottom: 10px; letter-spacing: .3px; }
+
+  .c-grey   { border-color: var(--grey);   background: var(--grey-bg); }
+  .c-blue   { border-color: var(--blue);   background: var(--blue-bg); }
+  .c-green  { border-color: var(--green);  background: var(--green-bg); }
+  .c-gold   { border-color: var(--gold);   background: var(--gold-bg); border-style: dashed; }
+  .c-red    { border-color: var(--red);   background: var(--red-bg); }
+  .c-purple { border-color: var(--purple); background: var(--purple-bg); }
+  .c-white-b{ border-color: var(--blue);   background: #FFFFFF; }
+  .t-blue { color: var(--blue); } .t-green { color: var(--green); }
+  .t-gold { color: #8A6D1E; } .t-red { color: var(--red); } .t-purple { color: var(--purple); }
+
+  /* 纵向箭头 */
+  .arrow { display: flex; flex-direction: column; align-items: center; margin: 3px 0; }
+  .arrow .shaft { width: 2px; height: 22px; background: #444444; }
+  .arrow.dashed .shaft { background: none; width: 0; border-left: 2px dashed var(--gold); }
+  .arrow .head { width: 0; height: 0; border-left: 6px solid transparent;
+                 border-right: 6px solid transparent; border-top: 8px solid #444444; }
+  .arrow.dashed .head { border-top-color: var(--gold); }
+  .arrow .tag { font-size: 11px; color: #666666; margin: 3px 0 2px; white-space: nowrap; }
+  .arrow.mini { margin: 8px 0 6px; }
+  .arrow.mini .shaft { height: 14px; }
+
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .grid3-views { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+  .grid3-heads { display: grid; grid-template-columns: 1.05fr 1.5fr 0.95fr; gap: 10px; }
+  .grid3-loss  { display: grid; grid-template-columns: 1fr 1.32fr 0.82fr; gap: 10px; }
+  .stub3 { display: grid; grid-template-columns: 1.05fr 1.5fr 0.95fr; gap: 10px; margin: 2px 0 0; }
+  .stub3 .s { display: flex; flex-direction: column; align-items: center; }
+  .stub3 .s .shaft { width: 2px; height: 14px; background: #444444; }
+  .stub3 .s .head  { width: 0; height: 0; border-left: 6px solid transparent;
+                     border-right: 6px solid transparent; border-top: 8px solid #444444; }
+  .stub2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 2px 0 0; }
+
+  /* 视图池 + CatW 并排 */
+  .row-flex { display: flex; align-items: stretch; gap: 0; }
+  .row-flex .views { flex: 1; }
+  .row-flex .catw { width: 268px; }
+  .hconnect { display: flex; flex-direction: column; justify-content: center;
+              align-items: center; padding: 0 4px; }
+  .hconnect .htag { font-size: 10.5px; color: #8A6D1E; text-align: center;
+                    line-height: 1.45; margin-bottom: 7px; }
+  .hconnect .hline { width: 42px; border-top: 2px dashed var(--gold); }
+  .hconnect .hhead { width: 0; height: 0; border-top: 5px solid transparent;
+                     border-bottom: 5px solid transparent; border-left: 7px solid var(--gold); }
+
+  /* 双流汇入骨干 */
+  .dual { display: flex; padding: 0 0; }
+  .dual .left  { flex: 1; display: flex; justify-content: center; }
+  .dual .right { width: 268px; display: flex; justify-content: center; }
+
+  .footnote { text-align: center; color: #999999; font-size: 11px; margin-top: 26px; line-height: 1.7; }
+  .legend { text-align: center; font-size: 11.5px; color: #777777; margin-top: 22px; }
+  .legend .k { display: inline-block; width: 26px; height: 0;
+               border-top: 2px solid #444; vertical-align: middle; margin: 0 4px 3px 10px; }
+  .legend .kd { display: inline-block; width: 26px; height: 0;
+                border-top: 2px dashed var(--gold); vertical-align: middle; margin: 0 4px 3px 10px; }
+
+  /* PDF 导出: 单页自定义尺寸 (内容 900px 宽 x 1369px 高 + body padding), 1:1 无缩放 */
+  @media print {
+    @page { size: 252mm 390mm; margin: 0; }
+    body { background: #FFFFFF; }
+    .box, .stage { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  }
+</style>
+</head>
+<body>
+<div class="diagram">
+  <h1>MICL v3.1 Architecture</h1>
+  <p class="subtitle">v3 基线 + CatW（类别逐列视图加权）—— 8 条候选改进路线中唯一通过 seed-99 配对验证门控而采纳的组件</p>
+
+  <div class="box c-grey narrow bold">原始 masked DataFrame（混合类型，未编码）</div>
+  <div class="arrow"><div class="shaft"></div><div class="head"></div></div>
+
+  <div class="box c-blue wide">
+    <span class="bold t-blue">STEP 1 · TabularCoder（内部自建）</span><br>
+    类别列 → 整数编码 1..V（0 = 缺失 token）&emsp;·&emsp; 数值列 → z-score 标准化
+  </div>
+  <div class="arrow"><div class="tag">X_enc + 观测掩码 M</div><div class="shaft"></div><div class="head"></div></div>
+
+  <div class="row-flex">
+    <div class="stage c-green views">
+      <div class="stage-title t-green">STEP 2 · ViewGenerator（hetero, K = 3）—— 同一缺失矩阵的三种完整化假设</div>
+      <div class="grid3-views">
+        <div class="box c-green">MICE_NB<br><small>贝叶斯链式方程</small></div>
+        <div class="box c-green">MICE_RF<br><small>GPU ExtraTrees 链</small></div>
+        <div class="box c-green">KNN<br><small>torch 实现</small></div>
+      </div>
+      <div class="arrow mini"><div class="shaft"></div><div class="head"></div></div>
+      <div class="box c-purple">分歧矩阵 U：数值 = 跨视图 std&emsp;·&emsp;类别 = 跨视图熵&emsp;·&emsp;观测格 = 0</div>
+    </div>
+    <div class="hconnect">
+      <div class="htag">双掩码留出测量<br>隐藏 25% 观测类别格<br>→ 临时视图池重拟合（无泄漏）</div>
+      <div style="display:flex; align-items:center">
+        <div class="hline"></div><div class="hhead"></div>
+      </div>
+    </div>
+    <div class="stage c-gold catw">
+      <div class="stage-title t-gold">STEP 3 · CatW&ensp;✦ v3.1 新增</div>
+      <div style="font-size:12.5px; line-height:1.7; text-align:center">
+        逐列视图可靠度 w[j, v]<br>
+        各视图对留出格的准确率<br>
+        → softmax(acc / 0.10)<br>
+        <small class="t-gold">仅注入类别侧 · 运行开销 +2%<br>验证：ΔF1 +0.017 · 零数据集回退</small>
+      </div>
+    </div>
+  </div>
+
+  <div class="dual">
+    <div class="left">
+      <div class="arrow"><div class="tag">K 视图 + U（token 门控输入）</div><div class="shaft"></div><div class="head"></div></div>
+    </div>
+    <div class="right">
+      <div class="arrow dashed"><div class="tag t-gold">w[j, v] → 类别共识 + 推理聚合</div><div class="shaft"></div><div class="head"></div></div>
+    </div>
+  </div>
+
+  <div class="stage c-blue wide">
+    <div class="stage-title t-blue">STEP 4 · _MICLNet 骨干（embed 64 · 3 层 · 2 头 · GELU · pre-norm）</div>
+    <div class="grid2">
+      <div class="box c-white-b">数值 token<br><small>w_j·x + b_j&ensp;⊕&ensp;gate MLP(m, u)</small></div>
+      <div class="box c-white-b">类别 token<br><small>共享 Embedding（按列偏移）⊕ fuse(emb, u)</small></div>
+    </div>
+    <div class="arrow mini"><div class="shaft"></div><div class="head"></div></div>
+    <div class="box c-blue bold">Transformer Encoder</div>
+    <div class="stub3">
+      <div class="s"><div class="shaft"></div><div class="head"></div></div>
+      <div class="s"><div class="shaft"></div><div class="head"></div></div>
+      <div class="s"><div class="shaft"></div><div class="head"></div></div>
+    </div>
+    <div class="grid3-heads">
+      <div class="box c-white-b">数值头<br><small>逐列 MLP</small></div>
+      <div class="box c-white-b">类别头<br><small>块对角 einsum · logit-0 永久屏蔽</small></div>
+      <div class="box c-white-b">对比投影头<br><small>→ InfoNCE</small></div>
+    </div>
+  </div>
+
+  <div class="arrow"><div class="tag">backprop</div><div class="shaft"></div><div class="head"></div></div>
+
+  <div class="stage c-red wide">
+    <div class="stage-title t-red">STEP 5 · 训练目标（每 batch · 每视图 v = 1..K 各前向一次）</div>
+    <div class="grid3-loss">
+      <div class="box c-red">λ<sub>rec</sub> · 重掩码重构<br><small>均匀掩 40% 观测格<br>数值 MSE + 类别 CE</small></div>
+      <div class="box c-red">λ<sub>cons</sub>(t) · 共识对齐<br><small>退火 0.5 → 0.1 · exp(−U) 逐格加权<br>数值 → 视图 median 锚点<br>类别 → CatW 加权软 CE 投票</small></div>
+      <div class="box c-red">λ<sub>cl</sub> · InfoNCE<br><small>同行跨视图为正对<br>行权重 exp(−Var)</small></div>
+    </div>
+  </div>
+
+  <div class="arrow"><div class="shaft"></div><div class="head"></div></div>
+
+  <div class="box c-purple wide">
+    <span class="bold t-purple">STEP 6 · 推理（transform：每视图前向 1 次，不重掩码）</span><br>
+    填补：数值 = 跨视图预测均值&emsp;·&emsp;类别 = CatW 加权概率 argmax<br>
+    不确定性：数值 = 跨视图 std × 原量纲&emsp;·&emsp;类别 = 平均分布熵&emsp;·&emsp;观测格 = NaN
+  </div>
+  <div class="arrow"><div class="shaft"></div><div class="head"></div></div>
+
+  <div class="box c-grey narrow bold">填补后 DataFrame&ensp;+&ensp;单元格级不确定性 DataFrame</div>
+
+  <div class="legend">
+    <span class="k"></span>数据流 / 训练信号<span class="kd"></span>CatW 测量与注入（v3.1）
+  </div>
+  <div class="footnote">
+    MICL v3.1 = v3（hetero K=3 视图 + median 共识 + λ 退火 + InfoNCE）+ CatW<br>
+    配套文件：micl_v31_architecture.mmd（mermaid 源）· make_arch_figure.py（PNG 版）· 本文件（HTML 版）
+  </div>
+</div>
+</body>
+</html>
