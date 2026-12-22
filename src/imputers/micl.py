@@ -27,6 +27,10 @@ r"""
 5. 推理: 每视图单次前向、不重掩码; 显式屏蔽类别 logit 0 (缺失 token 永不输出);
 6. 不确定性: 缺失数值格 = 跨视图集成预测 std (乘回原始量纲), 缺失类别格
    = 平均预测分布的熵, 观测格 = NaN。
+7. 工程 (seed-99 门控统计等价): 训练损失把 K 个视图拼接为单批 (K*B) 一次前向
+   (Transformer 逐行独立, 损失代数不变), 训练循环内启用 TF32 (进出恢复全局标志,
+   不影响同进程其他基线; 视图池/推理精度不变) —— RTX 3080 实测训练段 ~2.1x;
+   bf16 autocast 经门控否决 (小 kernel 场景派发开销反而拖慢且漂移更大)。
 """
 from __future__ import annotations
 
@@ -119,12 +123,12 @@ class _MICLNet(nn.Module):
             mu_u = torch.stack([m[:, self.pos_num_b], u[:, self.pos_num_b]], dim=2)  # (B, n_num, 2)
             tokens[:, self.pos_num_b] = (
                 self.num_w * x_num.unsqueeze(-1) + self.num_b + self.gate_mlp(mu_u)
-            )
+            ).to(tokens.dtype)  # autocast 下 Linear 出 bf16, 组装边界统一回 tokens 精度
         if self.n_cat:
             codes = x[:, self.pos_cat_b].long() + self.cat_offsets_b
             emb = self.cat_emb(codes)  # (B, n_cat, dim)
             uc = u[:, self.pos_cat_b].unsqueeze(2)
-            tokens[:, self.pos_cat_b] = self.cat_fuse(torch.cat([emb, uc], dim=2))
+            tokens[:, self.pos_cat_b] = self.cat_fuse(torch.cat([emb, uc], dim=2)).to(tokens.dtype)
 
         h = self.norm(self.encoder(tokens))
         num_pred = self.num_head(h[:, self.pos_num_b]).squeeze(-1) if self.n_num else h.new_zeros(B, 0)
@@ -295,9 +299,9 @@ class MICLImputer:
         return (torch.rand(m.shape, generator=gen, device=m.device) < self.mask_ratio) & obs
 
     # %%
-    def _weighted_infonce(self, z_list: List[torch.Tensor]) -> torch.Tensor:
-        """跨视图方差加权的实例级 InfoNCE: 同一行跨 K 视图为正对, 其余为负对"""
-        z = torch.stack(z_list, dim=0)  # (K, B, d)
+    def _weighted_infonce(self, z: torch.Tensor) -> torch.Tensor:
+        """跨视图方差加权的实例级 InfoNCE: 同一行跨 K 视图为正对, 其余为负对。
+        z: (K, B, d) —— 各视图批前向的投影嵌入。"""
         K, B, _ = z.shape
         var = z.var(dim=0).mean(dim=1)  # 行级跨视图方差
         w = torch.exp(-var)
@@ -319,69 +323,78 @@ class MICLImputer:
         return (w_rep * loss).sum() / w_rep.sum()
 
     def _losses(self, net, x, m, u, views, gen, lam_cons: float) -> torch.Tensor:
-        """一个 batch 的三部分损失: 重构 / 共识 / 对比 (全程无 CPU-GPU 同步点)"""
+        """一个 batch 的三部分损失: 重构 / 共识 / 对比 (全程无 CPU-GPU 同步点)。
+        T2 批前向: K 个视图拼接为单批 (K*B) 一次前向 —— Transformer 逐行独立,
+        损失代数与逐视图前向完全一致, kernel 启动次数 ÷K; 配合 fit 内的 TF32,
+        RTX 3080 实测训练段 ~2.1x (seed-99 门控: 数据集级零回退)。"""
         B, D = x.shape
-        rec_sum = rec_cnt = cons_sum = cons_cnt = x.new_zeros(())
-        zero, one = torch.zeros_like(m), torch.ones_like(m)
+        K = self.K
+        one = torch.ones_like(m)
         pos_num, pos_cat = net.pos_num_b, net.pos_cat_b
-        z_list = []
+        # 视图无关量只算一次 (原逐视图循环内重复计算 K 次)
+        miss_num = one[:, pos_num] - m[:, pos_num]
+        miss_cat = one[:, pos_cat] - m[:, pos_cat]
 
-        for v in range(self.K):
-            xv = views[v]
-            rem = self._draw_remask(m, gen)
-            x_in = torch.where(rem, torch.zeros_like(xv), xv)
-            m_in = torch.where(rem, zero, m)
-            num_pred, cat_logits, z = net(x_in, m_in, u)
-            z_list.append(z)
+        # K 个视图的重掩码一次采样 (行主序生成器流 == 逐视图顺序采样)
+        rem = (torch.rand((K,) + m.shape, generator=gen, device=m.device)
+               < self.mask_ratio) & m.bool()                      # (K, B, D)
+        m_rep = m.unsqueeze(0).expand(K, B, D)
+        m_in = torch.where(rem, torch.zeros_like(m_rep), m_rep)
+        x_in = torch.where(rem, torch.zeros_like(views), views)    # (K, B, D)
+        u_rep = u.unsqueeze(0).expand(K, B, D)
 
-            if net.n_num:
-                # 重构: 观测格重掩码 (数值 MSE)
-                sel = rem[:, pos_num].to(x.dtype)
-                diff = (num_pred - xv[:, pos_num]) ** 2
-                rec_sum = rec_sum + (diff * sel).sum()
-                rec_cnt = rec_cnt + sel.sum()
-                # 共识: 原缺失格向视图共识对齐, 按 exp(-U) 加权
-                # 聚合方式: median (默认, 对离群视图稳健) / mean
-                miss = one[:, pos_num] - m[:, pos_num]
-                agg_v = views[:, :, pos_num]
-                target = (
-                    agg_v.median(dim=0).values if self.consensus_agg == "median"
-                    else agg_v.mean(dim=0)
-                )
-                wc = torch.exp(-u[:, pos_num]) * miss
-                cons_sum = cons_sum + (wc * (num_pred - target) ** 2).sum()
-                cons_cnt = cons_cnt + wc.sum()
-            if net.n_cat:
-                # 类别侧: 单次 CE 覆盖全部类别列 (padding 大头展平)
-                lg = cat_logits.reshape(B * net.n_cat, net.V_max)
-                selc = rem[:, pos_cat].to(x.dtype)
-                ce = F.cross_entropy(lg, xv[:, pos_cat].long().reshape(-1), reduction="none")
-                rec_sum = rec_sum + (ce.view(B, net.n_cat) * selc).sum()
-                rec_cnt = rec_cnt + selc.sum()
-                # 类别共识: 视图经验分布的软目标 CE (保留投票份额的校准信息);
-                # cat_view_weighting=True 时按留出可靠度逐列加权 (softmax 行和为 1)
-                missc = one[:, pos_cat] - m[:, pos_cat]
-                codes_v = views[:, :, pos_cat].long()  # (K, B, n_cat)
-                wcc = torch.exp(-u[:, pos_cat]) * missc
-                if self.cat_view_w_ is not None:
-                    ce_stack = torch.stack(
-                        [F.cross_entropy(lg, codes_v[vb].reshape(-1), reduction="none")
-                         for vb in range(self.K)], dim=0,
-                    ).view(self.K, B, net.n_cat)
-                    ce_soft = (ce_stack * self.cat_view_w_.t().view(self.K, 1, net.n_cat)).sum(dim=0)
-                    cons_sum = cons_sum + (wcc * ce_soft).sum()
-                else:
-                    ce_soft = sum(
-                        F.cross_entropy(lg, codes_v[vb].reshape(-1), reduction="none")
-                        for vb in range(self.K)
-                    ) / self.K
-                    cons_sum = cons_sum + (wcc * ce_soft.view(B, net.n_cat)).sum()
-                cons_cnt = cons_cnt + wcc.sum()
+        num_pred, cat_logits, z = net(
+            x_in.reshape(K * B, D), m_in.reshape(K * B, D), u_rep.reshape(K * B, D))
+        num_pred = num_pred.view(K, B, -1)                         # (K, B, J)
+        z = z.view(K, B, -1)                                       # (K, B, dz)
+        rec_sum = rec_cnt = cons_sum = cons_cnt = x.new_zeros(())
+
+        if net.n_num:
+            # 重构: 观测格重掩码 (数值 MSE)
+            sel = rem[:, :, pos_num].to(x.dtype)                   # (K, B, J)
+            diff = (num_pred - views[:, :, pos_num]) ** 2
+            rec_sum = rec_sum + (diff * sel).sum()
+            rec_cnt = rec_cnt + sel.sum()
+            # 共识: 原缺失格向视图共识对齐, 按 exp(-U) 加权
+            # 聚合方式: median (默认, 对离群视图稳健) / mean
+            agg_v = views[:, :, pos_num]                           # (K, B, J)
+            target = (
+                agg_v.median(dim=0).values if self.consensus_agg == "median"
+                else agg_v.mean(dim=0)
+            )                                                      # (B, J)
+            wc = torch.exp(-u[:, pos_num]) * miss_num              # (B, J)
+            cons_sum = cons_sum + (wc * (num_pred - target.unsqueeze(0)) ** 2).sum()
+            cons_cnt = cons_cnt + wc.sum() * K
+        if net.n_cat:
+            # 类别重构: 各视图 logits 对自身视图编码的 CE (padding 大头展平)
+            lg = cat_logits.view(K, B, net.n_cat, net.V_max)
+            selc = rem[:, :, pos_cat].to(x.dtype)                  # (K, B, C)
+            codes_v = views[:, :, pos_cat].long()                  # (K, B, C)
+            ce_rec = F.cross_entropy(
+                lg.reshape(K * B * net.n_cat, net.V_max),
+                codes_v.reshape(-1), reduction="none",
+            ).view(K, B, net.n_cat)
+            rec_sum = rec_sum + (ce_rec * selc).sum()
+            rec_cnt = rec_cnt + selc.sum()
+            # 类别共识: 视图经验分布的软目标 CE (保留投票份额的校准信息);
+            # cat_view_weighting=True 时按留出可靠度逐列加权 (softmax 行和为 1)。
+            # ce_pairs[vb, k] = CE(logits_k, codes_vb) —— (K_vb, K_k, B, C)
+            lg_exp = lg.unsqueeze(0).expand(K, *lg.shape).reshape(-1, net.V_max)
+            cd_exp = codes_v.reshape(K, 1, B, net.n_cat).expand(K, K, B, net.n_cat).reshape(-1)
+            ce_pairs = F.cross_entropy(lg_exp, cd_exp, reduction="none").view(K, K, B, net.n_cat)
+            if self.cat_view_w_ is not None:
+                w_tv = self.cat_view_w_.t().view(K, 1, 1, net.n_cat)
+                ce_soft = (ce_pairs * w_tv).sum(dim=0)            # (K, B, C) 逐前向 k
+            else:
+                ce_soft = ce_pairs.mean(dim=0)
+            wcc = torch.exp(-u[:, pos_cat]) * miss_cat             # (B, C)
+            cons_sum = cons_sum + (wcc.unsqueeze(0) * ce_soft).sum()
+            cons_cnt = cons_cnt + wcc.sum() * K
 
         loss = self.lambda_rec * rec_sum / rec_cnt.clamp_min(1.0)
         loss = loss + lam_cons * cons_sum / cons_cnt.clamp_min(1.0)
-        if self.K > 1 and self.lambda_cl > 0:
-            loss = loss + self.lambda_cl * self._weighted_infonce(z_list)
+        if K > 1 and self.lambda_cl > 0:
+            loss = loss + self.lambda_cl * self._weighted_infonce(z)
         return loss
 
     # %%
@@ -429,38 +442,45 @@ class MICLImputer:
         n_train = len(train_idx)
 
         best_val, best_state, wait = float("inf"), None, 0
+        # T1: 训练循环启用 TF32 矩阵乘 (Ampere+); 作用域仅限本网络, 进出恢复全局
+        # 标志, 不影响同进程内其他基线 (视图池/KNN/推理仍为原精度)
+        _tf32_prev = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = True
         self.net_.train()
-        for epoch in range(self.epochs):
-            # lambda_cons 线性退火: 先锚定共识, 后松开让去噪信号精修
-            lam_cons = self.lambda_cons_end + (self.lambda_cons - self.lambda_cons_end) * (
-                1.0 - epoch / max(1, self.epochs - 1)
-            )
-            perm = torch.randperm(n_train, generator=gen, device=self.device)
-            for i in range(0, n_train, self.batch_size):
-                rows = train_idx[perm[i : i + self.batch_size]]
-                opt.zero_grad()
-                loss = self._losses(self.net_, X[rows], M[rows], U[rows], views[:, rows], gen, lam_cons)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.net_.parameters(), 5.0)
-                opt.step()
+        try:
+            for epoch in range(self.epochs):
+                # lambda_cons 线性退火: 先锚定共识, 后松开让去噪信号精修
+                lam_cons = self.lambda_cons_end + (self.lambda_cons - self.lambda_cons_end) * (
+                    1.0 - epoch / max(1, self.epochs - 1)
+                )
+                perm = torch.randperm(n_train, generator=gen, device=self.device)
+                for i in range(0, n_train, self.batch_size):
+                    rows = train_idx[perm[i : i + self.batch_size]]
+                    opt.zero_grad()
+                    loss = self._losses(self.net_, X[rows], M[rows], U[rows], views[:, rows], gen, lam_cons)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(self.net_.parameters(), 5.0)
+                    opt.step()
 
-            if valid_t is not None:
-                val_loss = self._valid_loss(valid_t, gen)
-                if self.verbose:
-                    print(f"epoch {epoch + 1}: train {loss.item():.4f} | valid {val_loss:.4f}")
-                if val_loss < best_val - 1e-5:
-                    best_val, wait = val_loss, 0
-                    best_state = copy.deepcopy(self.net_.state_dict())
-                else:
-                    wait += 1
-                    if wait >= patience:
-                        self.net_.load_state_dict(best_state)
-                        break
-            elif self.verbose:
-                print(f"epoch {epoch + 1}: train {loss.item():.4f}")
-        else:
-            if best_state is not None:
-                self.net_.load_state_dict(best_state)
+                if valid_t is not None:
+                    val_loss = self._valid_loss(valid_t, gen)
+                    if self.verbose:
+                        print(f"epoch {epoch + 1}: train {loss.item():.4f} | valid {val_loss:.4f}")
+                    if val_loss < best_val - 1e-5:
+                        best_val, wait = val_loss, 0
+                        best_state = copy.deepcopy(self.net_.state_dict())
+                    else:
+                        wait += 1
+                        if wait >= patience:
+                            self.net_.load_state_dict(best_state)
+                            break
+                elif self.verbose:
+                    print(f"epoch {epoch + 1}: train {loss.item():.4f}")
+            else:
+                if best_state is not None:
+                    self.net_.load_state_dict(best_state)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = _tf32_prev
 
         self.is_fitted_ = True
         return self

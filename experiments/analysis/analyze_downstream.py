@@ -6,14 +6,14 @@
 - experiments/results/downstream_raw.csv  (1950 行 = 13 方法 x 30 组合 x 5 种子, 含 Oracle)
 - experiments/results/baselines_raw.csv   (同网格保真度结果, 名义连接用于 fidelity-utility 联合分析)
 
-用法 (仓库根目录): uv run python experiments/analyze_downstream.py
+用法 (仓库根目录): uv run python experiments/analysis/analyze_downstream.py
 """
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 

@@ -3,17 +3,17 @@
 v3.1 正式结果最终分析: 全局头条 / 配对显著性 / v3->v3.1 逐数据集消融 / #1 盘点 / 不确定性校准。
 
 数据:
-- experiments/results/baselines_raw.csv            (正式 14 方法网格: 13 基线 x 150 + MICL v3.1 x 150 = 2100 行, 全方法 wd/tv 覆盖)
+- experiments/results/baselines_raw.csv            (全量重跑后 2100 行 = 13 基线 x 150 + MICL v3.1 x 150, 全方法 wd/tv 覆盖; 重跑完成前的旧 12 方法文件同样可运行, 缺失方法自动跳过)
 - experiments/results/baselines_raw_micl_v3_backup.csv (v3 MICL 150 行, 消融对照)
 
-用法 (仓库根目录): uv run python experiments/analyze_final.py
+用法 (仓库根目录): uv run python experiments/analysis/analyze_final.py
 """
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -48,7 +48,8 @@ def micl_rank(means: pd.Series, metric: str) -> int:
 
 
 # %% 1. 全局头条
-print("\n=== GLOBAL (14 methods) ===")
+N_METHODS = df["method"].nunique()
+print(f"\n=== GLOBAL ({N_METHODS} methods) ===")
 for metric in METRICS:
     means = df.groupby("method")[metric].mean()
     mv = means.get("MICL", np.nan)
@@ -56,7 +57,7 @@ for metric in METRICS:
     others = means.drop(index="MICL")
     best_name = others.idxmin() if METRICS[metric] == "min" else others.idxmax()
     best_v = others.min() if METRICS[metric] == "min" else others.max()
-    print(f"{metric:>9s}: MICL {mv:.3f}  rank {r}/14 | best baseline: {best_name} {best_v:.3f}")
+    print(f"{metric:>9s}: MICL {mv:.3f}  rank {r}/{N_METHODS} | best baseline: {best_name} {best_v:.3f}")
 
 # 平均名次 (与 run_baselines.print_summary 同口径)
 df["_rank_num"] = df.groupby(["dataset", "mechanism", "seed"])["nrmse"].rank()
@@ -74,6 +75,8 @@ piv_n = df.pivot_table(index=["dataset", "mechanism", "seed"], columns="method",
 piv_f = df.pivot_table(index=["dataset", "mechanism", "seed"], columns="method", values="f1")
 piv_r = df.pivot_table(index=["dataset", "mechanism", "seed"], columns="method", values="_rank_avg")
 for opp in ["MIWAE", "MICE_RF", "ReMasker", "OTImpute", "KNN", "MICE_NB", "GAIN", "DiffPuter", "MissDDIM"]:
+    if opp not in piv_n.columns or opp not in piv_f.columns or opp not in piv_r.columns:
+        continue  # 该方法尚不在当前结果 CSV 中 (如全量重跑完成前的旧文件)
     bn = piv_n[["MICL", opp]].dropna()
     _, p_n = wilcoxon(bn["MICL"], bn[opp])
     bf = piv_f[["MICL", opp]].dropna()
