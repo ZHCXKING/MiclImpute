@@ -6,19 +6,19 @@
 与 baselines_raw.csv 逐行连接, 用于 fidelity-utility 联合分析):
 - 对每个 UCI 数据集: 70/30 随机划分 (与 run_baselines 完全同种子同划分),
   目标列 y 保持完整不注入缺失;
-- 仅对特征注入缺失 (MCAR/MAR/MNAR, ratio=0.3; train 用 seed, test 用 seed+9999);
+- 仅对特征注入缺失 (MCAR/MAR/MNAR x 缺失率 0.1-0.5 共用梯度; train 用 seed, test 用 seed+9999);
 - 各填补方法在 masked train 上拟合, 对 masked train / test 分别填补;
 - 统一下游学习器: ExtraTrees(n_estimators=100, 固定种子), 在填补特征上训练并评估:
     binary -> Downstream_AUC / Acc / macro-F1;  multiclass -> Acc / macro-F1;
     regression -> Downstream_R2 / NRMSE
-- 方法集: 10 基线 + MICL + MICL_U (MICL 填补 + 不确定性附加特征, 独有能力实验)
+- 方法集: BASELINES + MICL
   + Oracle (不注入缺失的完整特征, 上限参照);
 - 结果逐条追加 experiments/results/downstream_raw.csv, 支持断点续跑。
 
 常用命令 (仓库根目录):
-    uv run python experiments/run_downstream.py --seeds 0 1 2 3 4          # 全网格
+    uv run python experiments/run_downstream.py --seeds 0 1 2 3 4          # 全网格 (无参数直接运行等价, PyCharm 直接 Run)
     uv run python experiments/run_downstream.py --datasets Heart Abalone Letter \
-        --seeds 0 --methods Oracle Median KNN MICL_U                        # 快速冒烟
+        --seeds 0 --methods Oracle Median KNN MICL                          # 快速冒烟
     uv run python experiments/run_downstream.py --summary-only
 """
 from __future__ import annotations
@@ -54,8 +54,7 @@ RESULTS_DIR = ROOT / "experiments" / "results"
 RESULTS_CSV = RESULTS_DIR / "downstream_raw.csv"
 TRAIN_FRAC = 0.7
 SEED_OFFSET_TEST = 9999        # 与 run_baselines.py 一致
-MICL_FAMILY = {"MICL", "MICL_U"}
-SPECIAL_METHODS = {"Oracle", "MICL", "MICL_U"}
+SPECIAL_METHODS = {"Oracle", "MICL"}
 EXTRA_METHODS = SPECIAL_METHODS | {"Mean", "MissForest"}
 PRIMARY = {"binary": "ds_auc", "multiclass": "ds_f1", "regression": "ds_r2"}
 
@@ -65,11 +64,13 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="填补方法下游预测效用基准")
     p.add_argument("--datasets", nargs="+", default=None, choices=UCI_DATASETS)
     p.add_argument("--methods", nargs="+", default=None,
-                   help=f"默认 BASELINES + MICL/MICL_U/Oracle; 另可选 {sorted(EXTRA_METHODS)}")
+                   help=f"默认 BASELINES + MICL/Oracle; 另可选 {sorted(EXTRA_METHODS)}")
     p.add_argument("--mechanisms", nargs="+", default=["MCAR", "MAR", "MNAR"],
                    choices=["MCAR", "MAR", "MNAR"])
-    p.add_argument("--ratios", nargs="+", type=float, default=[0.3])
-    p.add_argument("--seeds", nargs="+", type=int, default=[0])
+    p.add_argument("--ratios", nargs="+", type=float, default=[0.1, 0.2, 0.3, 0.4, 0.5],
+                   help="缺失率列表 (三种机制共用), 默认 0.1 0.2 0.3 0.4 0.5")
+    p.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2, 3, 4],
+                   help="随机种子列表, 默认正式网格 0-4 (PyCharm 直接 Run 即全量; 快速验证请显式传 --seeds 0)")
     p.add_argument("--summary-only", action="store_true")
     return p.parse_args()
 
@@ -77,12 +78,12 @@ def parse_args() -> argparse.Namespace:
 # %%
 def resolve_methods(names: list[str] | None) -> list[str]:
     if not names:
-        return list(BASELINES) + ["MICL", "MICL_U", "Oracle"]
+        return list(BASELINES) + ["MICL", "Oracle"]
     resolved = []
     for n in names:
         key = n.strip()
         canonical = {
-            "oracle": "Oracle", "micl": "MICL", "micl_u": "MICL_U",
+            "oracle": "Oracle", "micl": "MICL",
             "miclimputer": "MICL", "mean": "Mean",
         }.get(key.lower())
         if canonical:
@@ -153,8 +154,6 @@ def run_experiments(args: argparse.Namespace) -> pd.DataFrame:
                         test_df, ratio=ratio, mechanism=mechanism, seed=seed + SEED_OFFSET_TEST,
                         categorical_cols=cats, numerical_cols=nums, return_mask=True)
 
-                    micl_artifacts = None  # (X_tr, unc_tr, X_te, unc_te) —— MICL/MICL_U 共享一次拟合
-
                     for method in pending:
                         t0 = time.time()
                         base_row = {
@@ -167,22 +166,14 @@ def run_experiments(args: argparse.Namespace) -> pd.DataFrame:
                             if method == "Oracle":
                                 m = evaluate_downstream(
                                     train_df, y_train, test_df, y_test, task=task, seed=seed)
-                            elif method in MICL_FAMILY:
-                                if micl_artifacts is None:
-                                    imp = MICLImputer(
-                                        sparse_features=cats, dense_features=nums, seed=seed)
-                                    imp.fit(train_masked)
-                                    X_tr, u_tr = imp.transform(train_masked, return_uncertainty=True)
-                                    X_te, u_te = imp.transform(test_masked, return_uncertainty=True)
-                                    micl_artifacts = (X_tr, u_tr, X_te, u_te)
-                                X_tr, u_tr, X_te, u_te = micl_artifacts
-                                if method == "MICL_U":
-                                    m = evaluate_downstream(
-                                        X_tr, y_train, X_te, y_test, task=task, seed=seed,
-                                        train_uncertainty=u_tr, test_uncertainty=u_te)
-                                else:
-                                    m = evaluate_downstream(
-                                        X_tr, y_train, X_te, y_test, task=task, seed=seed)
+                            elif method == "MICL":
+                                imp = MICLImputer(
+                                    sparse_features=cats, dense_features=nums, seed=seed)
+                                imp.fit(train_masked)
+                                X_tr = imp.transform(train_masked)
+                                X_te = imp.transform(test_masked)
+                                m = evaluate_downstream(
+                                    X_tr, y_train, X_te, y_test, task=task, seed=seed)
                             else:
                                 imp = get_imputer(method, seed=seed)
                                 coder = TabularCoder(cats, nums).fit(train_masked)
@@ -225,7 +216,7 @@ def print_summary(res: pd.DataFrame) -> None:
         return
     ok["_prim"] = ok["task"].map(PRIMARY)
     ok["_prim_val"] = ok.apply(lambda r: r[r["_prim"]], axis=1)
-    ok["_rank"] = ok.groupby(["dataset", "mechanism", "seed"])["_prim_val"].rank(ascending=False)
+    ok["_rank"] = ok.groupby(["dataset", "mechanism", "ratio", "seed"])["_prim_val"].rank(ascending=False)
 
     agg = ok.groupby("method").agg(
         runs=("method", "size"),

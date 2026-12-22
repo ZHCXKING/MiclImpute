@@ -16,9 +16,11 @@
     # 1. 冒烟验证 (Heart 单数据集, 极小 epoch, 约 1 分钟)
     uv run python experiments/run_baselines.py --smoke
     # 2. 快速基准 (全部 10 数据集; 大数据集自动子采样到 4000 行; 深度基线 40 epoch)
-    uv run python experiments/run_baselines.py --quick
-    # 3. 全量网格 (深度基线使用各自的默认 epoch)
-    uv run python experiments/run_baselines.py --seeds 0 1 2 --mcar-ratios 0.1 0.3 0.5
+    uv run python experiments/run_baselines.py --quick --seeds 0
+    # 3. 全量正式网格 (无参数直接运行即为正式配置: 14 方法 x 10 数据集 x MCAR/MAR/MNAR
+    #    x 缺失率 0.1/0.2/0.3/0.4/0.5 x 种子 0-4, 共 10500 行; 深度基线使用各自默认 epoch;
+    #    PyCharm 中对本文件直接 Run 等价于此)
+    uv run python experiments/run_baselines.py
     # 4. 只跑部分方法 / 数据集 / 机制
     uv run python experiments/run_baselines.py --datasets Heart Credit Wine --methods KNN MICE_NB ReMasker
     uv run python experiments/run_baselines.py --mechanisms MCAR MNAR
@@ -67,6 +69,11 @@ TRAIN_FRAC = 0.7               # 训练集比例
 SEED_OFFSET_TEST = 9999        # test 侧缺失注入的种子偏移, 保证 train/test 掩码不同
 DEEP_METHODS = {"GAIN", "MIWAE", "OTImpute", "ReMasker", "DiffPuter", "MissDDIM", "MICL"}
 EXTRA_METHODS = {"Mean", "MissForest", "MICL"}  # BASELINES 之外可选的方法别名
+# 无参数运行 (PyCharm 直接 Run) 的正式方法集: 12 BASELINES + Mean + MICL, 与 run_formal_benchmark.bat 一致
+FORMAL_METHODS = ["Median", "Mode", "Zero", "Mean", "KNN", "MICE_NB", "MICE_RF",
+                  "GAIN", "MIWAE", "OTImpute", "ReMasker", "DiffPuter", "MissDDIM", "MICL"]
+# 正式网格的缺失率梯度 (MCAR/MAR/MNAR 共用; 与种子 0-4、3 种机制构成全因子设计)
+DEFAULT_RATIOS = [0.1, 0.2, 0.3, 0.4, 0.5]
 MICL_NAMES = {"MICL", "MICLIMPUTER"}
 # 结果 CSV 的后补列 (MICL 不确定性校准 + 分布保真次级指标; 旧文件自动补齐以保证追加对齐)
 _NEW_CSV_COLS = ("unc_spearman_num", "unc_spearman_cat", "wd", "tv")
@@ -77,17 +84,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--datasets", nargs="+", default=None,
                         choices=UCI_DATASETS, help="要跑的数据集列表, 默认全部 10 个")
     parser.add_argument("--methods", nargs="+", default=None,
-                        help=f"要跑的填补器列表, 默认全部 BASELINES={BASELINES}; 另可选 {sorted(EXTRA_METHODS)}")
+                        help=f"要跑的填补器列表, 默认正式 14 方法 {FORMAL_METHODS}; 另可选 {sorted(EXTRA_METHODS)}")
     parser.add_argument("--mechanisms", nargs="+", default=["MCAR", "MAR", "MNAR"],
                         choices=["MCAR", "MAR", "MNAR"], help="缺失机制列表")
-    parser.add_argument("--mcar-ratios", nargs="+", type=float, default=[0.3],
-                        help="MCAR 缺失率列表, 默认 0.3")
-    parser.add_argument("--mar-ratios", nargs="+", type=float, default=[0.3],
-                        help="MAR 缺失率列表, 默认 0.3")
-    parser.add_argument("--mnar-ratios", nargs="+", type=float, default=[0.3],
-                        help="MNAR 缺失率列表, 默认 0.3")
-    parser.add_argument("--seeds", nargs="+", type=int, default=[0],
-                        help="随机种子列表, 默认 0")
+    parser.add_argument("--mcar-ratios", nargs="+", type=float, default=list(DEFAULT_RATIOS),
+                        help=f"MCAR 缺失率列表, 默认 {DEFAULT_RATIOS}")
+    parser.add_argument("--mar-ratios", nargs="+", type=float, default=list(DEFAULT_RATIOS),
+                        help=f"MAR 缺失率列表, 默认 {DEFAULT_RATIOS}")
+    parser.add_argument("--mnar-ratios", nargs="+", type=float, default=list(DEFAULT_RATIOS),
+                        help=f"MNAR 缺失率列表, 默认 {DEFAULT_RATIOS}")
+    parser.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2, 3, 4],
+                        help="随机种子列表, 默认正式网格 0-4 (快速验证请显式传 --seeds 0)")
     parser.add_argument("--quick", action="store_true",
                         help=f"快速模式: 大数据集子采样到 {QUICK_MAX_ROWS} 行, 深度基线 {QUICK_EPOCHS} epoch")
     parser.add_argument("--smoke", action="store_true",
@@ -99,9 +106,9 @@ def parse_args() -> argparse.Namespace:
 
 # %%
 def resolve_methods(names: list[str] | None) -> list[str]:
-    """解析方法列表并校验名称合法性"""
+    """解析方法列表并校验名称合法性 (无参数时为正式 14 方法集)"""
     if not names:
-        return list(BASELINES)
+        return list(FORMAL_METHODS)
     resolved = []
     for n in names:
         key = n.strip()

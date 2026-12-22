@@ -1,9 +1,9 @@
 # %%
 """
-v3.1 正式结果最终分析: 全局头条 / 配对显著性 / v3->v3.1 逐数据集消融 / #1 盘点 / 不确定性校准。
+v3.1 正式结果最终分析: 全局头条 / 配对显著性 / v3->v3.1 逐数据集消融 / #1 盘点 / 不确定性校准 / MCAR 缺失率敏感性。
 
 数据:
-- experiments/results/baselines_raw.csv            (全量重跑后 2100 行 = 13 基线 x 150 + MICL v3.1 x 150, 全方法 wd/tv 覆盖; 重跑完成前的旧 12 方法文件同样可运行, 缺失方法自动跳过)
+- experiments/results/baselines_raw.csv            (主表只取缺失率 0.3: 全量重跑后 2100 行 = 13 基线 x 150 + MICL v3.1 x 150, 全方法 wd/tv 覆盖; 第 6 节按机制 x 缺失率(0.1-0.5)另行汇总敏感性; 重跑完成前的旧 12 方法文件同样可运行, 缺失方法自动跳过)
 - experiments/results/baselines_raw_micl_v3_backup.csv (v3 MICL 150 行, 消融对照)
 
 用法 (仓库根目录): uv run python experiments/analysis/analyze_final.py
@@ -24,6 +24,9 @@ from scipy.stats import wilcoxon
 RESULTS = ROOT / "experiments" / "results"
 df = pd.read_csv(RESULTS / "baselines_raw.csv")
 df = df[df["status"] == "ok"].copy()
+df_all = df.copy()
+if "ratio" in df.columns:  # 主表 (第 1-5 节) 只使用正式缺失率 0.3; 其余缺失率仅供第 6 节敏感性
+    df = df[np.isclose(df["ratio"].astype(float), 0.3)].copy()
 v3 = pd.read_csv(RESULTS / "baselines_raw_micl_v3_backup.csv")
 v3 = v3[v3["status"] == "ok"].copy()
 
@@ -151,3 +154,18 @@ micl_new = df[df["method"] == "MICL"]
 print("\n=== uncertainty calibration v3 -> v3.1 ===")
 for c in ["unc_spearman_num", "unc_spearman_cat"]:
     print(f"  {c}: {v3[c].mean():.3f} -> {micl_new[c].mean():.3f} ({micl_new[c].mean() - v3[c].mean():+.3f})")
+
+# %%
+# 6. 缺失率敏感性 (每种机制 x 每个缺失率单独成行; 主表 0.3 与此处 0.3 行同源可对照)
+print("\n=== missing-ratio sensitivity by mechanism (MICL rank/value per ratio) ===")
+for mech in MECHS:
+    sens = df_all[df_all["mechanism"] == mech] if "mechanism" in df_all.columns else df_all
+    for ratio in sorted(sens["ratio"].astype(float).unique()):
+        sub = sens[np.isclose(sens["ratio"].astype(float), ratio)]
+        line = f"{mech} ratio {ratio:.1f} (n={len(sub)}):"
+        for metric in METRICS:
+            means = sub.groupby("method")[metric].mean()
+            r = micl_rank(means, metric)
+            mv = means.get("MICL", np.nan)
+            line += f"  {metric[:4]}:#{r}({mv:.3f})" if r > 0 else f"  {metric[:4]}:-- "
+        print(line)

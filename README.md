@@ -46,12 +46,14 @@ uv run python smoke_test.py            # 约 1 分钟全管线自检（改动 sr
 - **数据集**：10 个 UCI 基准（Adult、Credit、Bank、Heart、Australian、Abalone、Letter、Breast、Wine、Spam；固定二分类/多分类/回归任务，混合类型与纯数值并存），默认读 DropNaData 完整样本并剥离目标列防泄漏。
 - **划分与注入**：70/30 随机划分，训练/测试两侧独立注入（测试侧种子偏移），机制 MCAR（默认比率 0.3）/MAR/MNAR。
 - **指标**：仅在注入缺失格上计算 —— 数值 NRMSE/MAE、类别 Accuracy/Macro-F1（主指标）；列归一化 Wasserstein-1（WD）与类别 Total Variation（TV，次级分布指标）；MICL 额外记录不确定性-误差 Spearman 校准。
-- **下游效用**：目标列不注入、统一 ExtraTrees 学习器（Oracle 为无缺失上限，MICL_U 额外拼接不确定性特征）。
+- **下游效用**：目标列不注入、统一 ExtraTrees 学习器（Oracle 为无缺失上限）。
 
 ## 实验入口
 
 ```bash
-# 保真度基准（主模型需显式指定，默认只跑 12 个基线）
+# 一键全量（PyCharm 中直接 Run 本文件亦可）：保真度 -> 下游 -> 消融；三者均为 3 机制 x 5 缺失率(0.1-0.5) x 5 种子全因子网格
+uv run python experiments/run_all.py            # 加 --dry-run 只打印命令不执行；各步均可断点续跑
+# 保真度基准（三个脚本无参数运行即各自的正式全网格，MICL 已含在默认方法集内）
 uv run python experiments/run_baselines.py --smoke            # Heart 单点冒烟
 uv run python experiments/run_baselines.py --quick            # 子采样 4000 行 + 40 epoch 趋势快查
 uv run python experiments/run_baselines.py --methods MICL     # 只跑主模型全网格（约 1.2–1.4 h）
@@ -77,8 +79,8 @@ uv run python experiments/analysis/analyze_downstream.py
 |---|---|
 | `baselines_raw_v31_formal.csv` | 锁定的 v3.1 正式档（12 方法 × 150 组合） |
 | `baselines_raw_micl_v3_backup.csv` | v3 阶段 MICL 对照（供 v3→v3.1 消融） |
-| `baselines_raw.csv` | 14 方法全量重跑（含 WD/TV 与扩散基线），进行中，跑完共 2100 行 |
-| `downstream_raw.csv` | 下游效用完整档（13 方法 × 150；早于扩散基线） |
+| `baselines_raw.csv` | 14 方法全因子网格（含 WD/TV 与扩散基线），目标 10500 行；已有行主要为缺失率 0.3 子集，续跑自动补齐其余缺失率 |
+| `downstream_raw.csv` | 下游效用档（现有 1800 行 = 缺失率 0.3 子集；全因子目标 10500 行，续跑补齐扩散基线与各缺失率） |
 | `ablation_raw.csv` | 正式消融档，尚未生成 |
 
 ## 约定摘要

@@ -14,7 +14,7 @@ status == ok 的 (dataset, mechanism, ratio, seed, config) 组合)。
 - 可选 (--configs 显式点名): view_bootstrap / view_cutmix / K2 / K4 / K5 / K6
 
 用法 (仓库根目录):
-    uv run python experiments/run_ablation.py                                  # 默认 9 配置 x 3 种子 (~50-60 h)
+    uv run python experiments/run_ablation.py                                  # 默认全网格: 9 配置 x 10 数据集 x 3 机制 x 5 缺失率 x 5 种子 = 6750 次运行 (数百小时量级, 可断点续跑/分批)
     uv run python experiments/run_ablation.py --configs no_cons no_cl --seeds 0 1 2   # 子集分批
     uv run python experiments/run_ablation.py --datasets Heart Breast --seeds 0    # 快速抽查
 """
@@ -50,7 +50,7 @@ RESULTS_DIR = ROOT / "experiments" / "results"
 RESULTS_CSV = RESULTS_DIR / "ablation_raw.csv"
 TRAIN_FRAC = 0.7
 SEED_OFFSET_TEST = 9999        # 与 run_baselines.py 一致: test 侧注入种子偏移
-DEFAULT_SEEDS = [0, 1, 2]      # 消融默认 3 种子 (与正式网格 seeds 0-2 配对可比)
+DEFAULT_SEEDS = [0, 1, 2, 3, 4]  # 与正式网格一致的 5 种子 (同注入同种子严格配对)
 
 ABLATIONS = {
     # ---- 组件移除 (论文核心消融表) ----
@@ -83,7 +83,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--datasets", nargs="+", default=None, choices=UCI_DATASETS)
     p.add_argument("--mechanisms", nargs="+", default=["MCAR", "MAR", "MNAR"],
                    choices=["MCAR", "MAR", "MNAR"])
-    p.add_argument("--ratio", type=float, default=0.3)
+    p.add_argument("--ratios", nargs="+", type=float, default=[0.1, 0.2, 0.3, 0.4, 0.5],
+                   help="缺失率列表 (三种机制共用), 默认 0.1 0.2 0.3 0.4 0.5")
     p.add_argument("--seeds", nargs="+", type=int, default=DEFAULT_SEEDS)
     p.add_argument("--configs", nargs="+", default=list(ABLATIONS),
                    help=f"消融配置列表, 可选 {sorted(ALL_ABLATIONS)}")
@@ -114,9 +115,9 @@ def run_experiments(args: argparse.Namespace) -> pd.DataFrame:
     cfgs = {c: ALL_ABLATIONS[c] for c in args.configs}
     datasets = args.datasets if args.datasets else list(UCI_DATASETS)
     done = load_done_keys()
-    n_total = len(datasets) * len(args.mechanisms) * len(args.seeds) * len(cfgs)
+    n_total = len(datasets) * len(args.mechanisms) * len(args.ratios) * len(args.seeds) * len(cfgs)
     print(f"消融网格: {len(cfgs)} 配置 x {len(datasets)} 数据集 x {args.mechanisms} "
-          f"x seeds {args.seeds} (~{n_total} 次 MICL 运行)")
+          f"x ratios {args.ratios} x seeds {args.seeds} (~{n_total} 次 MICL 运行)")
     print(f"结果文件: {RESULTS_CSV}")
     print("-" * 88)
 
@@ -129,22 +130,22 @@ def run_experiments(args: argparse.Namespace) -> pd.DataFrame:
             train_df = df.iloc[perm[:n_train]].reset_index(drop=True)
             test_df = df.iloc[perm[n_train:]].reset_index(drop=True)
 
-            for mechanism in args.mechanisms:
+            for mechanism, ratio in [(m, r) for m in args.mechanisms for r in args.ratios]:
                 train_masked, _ = inject_missingness(
-                    train_df, ratio=args.ratio, mechanism=mechanism, seed=seed,
+                    train_df, ratio=ratio, mechanism=mechanism, seed=seed,
                     categorical_cols=cats, numerical_cols=nums, return_mask=True)
                 test_masked, eval_mask = inject_missingness(
-                    test_df, ratio=args.ratio, mechanism=mechanism,
+                    test_df, ratio=ratio, mechanism=mechanism,
                     seed=seed + SEED_OFFSET_TEST, categorical_cols=cats,
                     numerical_cols=nums, return_mask=True)
 
                 for cname, cfg in cfgs.items():
-                    if (dataset, mechanism, float(args.ratio), seed, cname) in done:
+                    if (dataset, mechanism, float(ratio), seed, cname) in done:
                         continue
                     t0 = time.time()
                     base_row = {
                         "dataset": dataset, "mechanism": mechanism,
-                        "ratio": args.ratio, "seed": seed, "config": cname,
+                        "ratio": ratio, "seed": seed, "config": cname,
                         "n_train": len(train_df), "n_test": len(test_df),
                         "timestamp": datetime.now().isoformat(timespec="seconds"),
                     }
@@ -201,11 +202,11 @@ def print_summary(res: pd.DataFrame) -> None:
     ctl = ok[ok["config"] == CONTROL]
     if not len(ctl):
         return
-    print(f"\n=== 相对 {CONTROL} 的配对差 (同 dataset+mechanism+seed) ===")
-    ctl = ctl.set_index(["dataset", "mechanism", "seed"])
+    print(f"\n=== 相对 {CONTROL} 的配对差 (同 dataset+mechanism+ratio+seed) ===")
+    ctl = ctl.set_index(["dataset", "mechanism", "ratio", "seed"])
     order = [c for c in ALL_ABLATIONS if c in set(ok["config"]) and c != CONTROL]
     for cname in order:
-        sub = ok[ok["config"] == cname].set_index(["dataset", "mechanism", "seed"])
+        sub = ok[ok["config"] == cname].set_index(["dataset", "mechanism", "ratio", "seed"])
         common = ctl.index.intersection(sub.index)
         if not len(common):
             continue
