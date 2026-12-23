@@ -24,6 +24,7 @@ data/                10 个 UCI 数据集（parquet + Metadata.json，由 fetch_
 experiments/         基准 / 下游 / 消融实验脚本，analysis/ 为论文表生成脚本
 experiments/results/ 逐条追加的可续跑结果 CSV
 figures/             MICL v3.1 架构图（html/pdf）
+paper/               论文 LaTeX 手稿（micl.tex / micl.pdf）
 Baseline_Model_Paper/ 基线与相关工作参考论文
 smoke_test.py        全管线快速自检
 ```
@@ -43,7 +44,7 @@ uv run python smoke_test.py            # 约 1 分钟全管线自检（改动 sr
 ## 数据与评测协议
 
 - **数据集**：10 个 UCI 基准（Adult、Credit、Bank、Heart、Australian、Abalone、Letter、Breast、Wine、Spam；固定二分类/多分类/回归任务，混合类型与纯数值并存），默认读 DropNaData 完整样本并剥离目标列防泄漏。
-- **划分与注入**：70/30 随机划分，训练/测试两侧独立注入（测试侧种子偏移），机制 MCAR（默认比率 0.3）/MAR/MNAR。
+- **划分与注入**：70/30 随机划分，训练/测试两侧独立注入（测试侧种子偏移），机制 MCAR/MAR/MNAR × 缺失率 0.1–0.5（正式网格全因子）。
 - **指标**：仅在注入缺失格上计算 —— 数值 NRMSE/MAE、类别 Accuracy/Macro-F1（主指标）；列归一化 Wasserstein-1（WD）与类别 Total Variation（TV，次级分布指标）；MICL 额外记录不确定性-误差 Spearman 校准。
 - **下游效用**：目标列不注入、统一 ExtraTrees 学习器（Oracle 为无缺失上限）。
 
@@ -55,7 +56,7 @@ uv run python experiments/run_all.py            # 加 --dry-run 只打印命令�
 # 保真度基准（三个脚本无参数运行即各自的正式全网格，MICL 已含在默认方法集内）
 uv run python experiments/run_baselines.py --smoke            # Heart 单点冒烟
 uv run python experiments/run_baselines.py --quick            # 子采样 4000 行 + 40 epoch 趋势快查
-uv run python experiments/run_baselines.py --methods MICL     # 只跑主模型全网格（单缺失率约 4 h）
+uv run python experiments/run_baselines.py --methods MICL     # 只跑主模型（全因子 ~20 h；单缺失率 ~4 h）
 uv run python experiments/run_baselines.py --summary-only     # 基于已有 CSV 输出排名
 
 # 下游效用与消融（同协议、结果可按数据集/机制/比率/种子 joined 分析）
@@ -75,11 +76,11 @@ uv run python experiments/analysis/analyze_downstream.py
 
 | 文件 | 内容 |
 |---|---|
-| `baselines_raw_v31_formal.csv` | 锁定的 v3.1 正式档（12 方法 × 150 组合） |
-| `baselines_raw_micl_v3_backup.csv` | v3 阶段 MICL 对照（供 v3→v3.1 消融） |
-| `baselines_raw.csv` | 14 方法全因子网格（含 WD/TV 与扩散基线），目标 10500 行；已有行主要为缺失率 0.3 子集，续跑自动补齐其余缺失率 |
-| `downstream_raw.csv` | 下游效用档（现有 1800 行 = 缺失率 0.3 子集；全因子目标 10500 行，续跑补齐扩散基线与各缺失率） |
-| `ablation_raw.csv` | 正式消融档，尚未生成 |
+| `baselines_raw.csv` | 14 方法保真度网格（含 WD/TV 与扩散基线），目标 10500 行 |
+| `downstream_raw.csv` | 下游效用网格（13 填补器 + Oracle），目标 10500 行 |
+| `ablation_raw.csv` | MICL v3.1 消融档（9 配置；`no_catw` 兼作 v3 对照），目标 6750 行 |
+
+2026-12-23 已清空全部历史 CSV（含 v3 备份档与 v3.1 正式档）从零重跑；CatW（v3→v3.1）消融对照改由 `ablation_raw.csv` 的 `no_catw` 配置提供——同代码配对，比跨实现的历史档案对比更严谨。
 
 ## 约定摘要
 

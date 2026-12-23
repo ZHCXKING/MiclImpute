@@ -24,7 +24,7 @@
     # 4. 只跑部分方法 / 数据集 / 机制
     uv run python experiments/run_baselines.py --datasets Heart Credit Wine --methods KNN MICE_NB ReMasker
     uv run python experiments/run_baselines.py --mechanisms MCAR MNAR
-    # 5. 只跑主模型 MICL (10 数据集 x 3 机制, 基线 300 条已完成自动跳过)
+    # 5. 只跑主模型 MICL (全因子网格, 断点续跑)
     uv run python experiments/run_baselines.py --methods MICL
     # 6. 查看汇总排名 (基于已有结果文件, 不跑新实验)
     uv run python experiments/run_baselines.py --summary-only
@@ -69,7 +69,7 @@ TRAIN_FRAC = 0.7               # 训练集比例
 SEED_OFFSET_TEST = 9999        # test 侧缺失注入的种子偏移, 保证 train/test 掩码不同
 DEEP_METHODS = {"GAIN", "MIWAE", "OTImpute", "ReMasker", "DiffPuter", "MissDDIM", "MICL"}
 EXTRA_METHODS = {"Mean", "MissForest", "MICL"}  # BASELINES 之外可选的方法别名
-# 无参数运行 (PyCharm 直接 Run) 的正式方法集: 12 BASELINES + Mean + MICL, 与 run_formal_benchmark.bat 一致
+# 无参数运行 (PyCharm 直接 Run) 的正式方法集: 12 BASELINES + Mean + MICL
 FORMAL_METHODS = ["Median", "Mode", "Zero", "Mean", "KNN", "MICE_NB", "MICE_RF",
                   "GAIN", "MIWAE", "OTImpute", "ReMasker", "DiffPuter", "MissDDIM", "MICL"]
 # 正式网格的缺失率梯度 (MCAR/MAR/MNAR 共用; 与种子 0-4、3 种机制构成全因子设计)
@@ -117,11 +117,9 @@ def resolve_methods(names: list[str] | None) -> list[str]:
         except ValueError as exc:
             raise SystemExit(f"未知方法 '{n}': {exc}")
         # 统一展示名 (如用户写 'ot' -> 'OTImpute')
-        upper = key.upper()
-        display = key if key in BASELINES else key
-        if upper in ("OT", "SINKHORN"):
-            display = "OTImpute"
-        resolved.append(display)
+        if key.upper() in ("OT", "SINKHORN"):
+            key = "OTImpute"
+        resolved.append(key)
     return resolved
 
 

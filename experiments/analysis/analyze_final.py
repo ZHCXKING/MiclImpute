@@ -24,7 +24,10 @@ import pandas as pd
 from scipy.stats import wilcoxon
 
 RESULTS = ROOT / "experiments" / "results"
-df = pd.read_csv(RESULTS / "baselines_raw.csv")
+_FID_PATH = RESULTS / "baselines_raw.csv"
+if not _FID_PATH.exists():
+    raise SystemExit(f"结果文件不存在: {_FID_PATH}\n先运行 experiments/run_baselines.py (或 run_all.py) 生成结果。")
+df = pd.read_csv(_FID_PATH)
 df = df[df["status"] == "ok"].copy()
 df_all = df.copy()
 if "ratio" in df.columns:  # 主表 (第 1-5 节) 只使用正式缺失率 0.3; 其余缺失率仅供第 6 节敏感性

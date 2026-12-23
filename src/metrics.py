@@ -199,21 +199,14 @@ def evaluate_downstream(
     y_test: pd.Series,
     task: str = "binary",
     seed: int = 42,
-    train_uncertainty: Optional[pd.DataFrame] = None,
-    test_uncertainty: Optional[pd.DataFrame] = None,
 ) -> Dict[str, float]:
     """
     评估填补后的数据在下游预测任务（二分类 / 多分类 / 回归）上的表现。
-    若同时传入 uncertainty_df，可验证不确定性特征对下游模型的增益。
+    (MICL_U 不确定性附加特征变体已于 2026-12-22 配对消融否决并移除;
+    不确定性输出仅用于填补校准指标, 不再进入下游特征。)
     """
     X_tr = X_train_imp.apply(pd.to_numeric, errors="coerce").fillna(0.0).copy()
     X_te = X_test_imp.apply(pd.to_numeric, errors="coerce").fillna(0.0).copy()
-
-    if train_uncertainty is not None and test_uncertainty is not None:
-        u_tr = train_uncertainty.apply(pd.to_numeric, errors="coerce").fillna(0.0).add_suffix("_unc")
-        u_te = test_uncertainty.apply(pd.to_numeric, errors="coerce").fillna(0.0).add_suffix("_unc")
-        X_tr = pd.concat([X_tr, u_tr], axis=1)
-        X_te = pd.concat([X_te, u_te], axis=1)
 
     task_lower = task.lower()
     if task_lower in ("binary", "multiclass"):

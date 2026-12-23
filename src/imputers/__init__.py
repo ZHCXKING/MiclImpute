@@ -3,7 +3,8 @@
 填补器工厂与基线注册表 (src/imputers/)
 包含:
 - 传统统计/机器学习基线: Median, Mode, Zero, Mean, KNN (GPU), MICE_NB, MICE_RF (GPU ExtraTrees), MissForest (CPU RF)
-- 深度学习与前沿基线: GAIN (ICML 2018), MIWAE (ICML 2019), OTImpute/Sinkhorn (ICML 2020), ReMasker (ICLR 2024)
+- 深度学习与前沿基线: GAIN (ICML 2018), MIWAE (ICML 2019), OTImpute/Sinkhorn (ICML 2020), ReMasker (ICLR 2024),
+  DiffPuter (EDM 扩散 + EM, ICLR 2025), MissDDIM (条件 DDPM + 确定性 DDIM, CIKM 2025)
 """
 from __future__ import annotations
 

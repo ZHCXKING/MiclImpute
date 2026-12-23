@@ -123,12 +123,12 @@ class _MICLNet(nn.Module):
             mu_u = torch.stack([m[:, self.pos_num_b], u[:, self.pos_num_b]], dim=2)  # (B, n_num, 2)
             tokens[:, self.pos_num_b] = (
                 self.num_w * x_num.unsqueeze(-1) + self.num_b + self.gate_mlp(mu_u)
-            ).to(tokens.dtype)  # autocast 下 Linear 出 bf16, 组装边界统一回 tokens 精度
+            )
         if self.n_cat:
             codes = x[:, self.pos_cat_b].long() + self.cat_offsets_b
             emb = self.cat_emb(codes)  # (B, n_cat, dim)
             uc = u[:, self.pos_cat_b].unsqueeze(2)
-            tokens[:, self.pos_cat_b] = self.cat_fuse(torch.cat([emb, uc], dim=2)).to(tokens.dtype)
+            tokens[:, self.pos_cat_b] = self.cat_fuse(torch.cat([emb, uc], dim=2))
 
         h = self.norm(self.encoder(tokens))
         num_pred = self.num_head(h[:, self.pos_num_b]).squeeze(-1) if self.n_num else h.new_zeros(B, 0)

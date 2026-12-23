@@ -3,7 +3,7 @@
 下游效用最终分析: 主表 / 配对显著性 / 保真度-效用联合分析 / Oracle 保持率。
 
 数据:
-- experiments/results/downstream_raw.csv  (全网格目标 10500 行 = 14 条目 x 10 数据集 x 3 机制 x 5 缺失率 x 5 种子, 含 Oracle; 当前文件可能只是缺失率 0.3 子集)
+- experiments/results/downstream_raw.csv  (全网格目标 10500 行 = 14 条目 x 10 数据集 x 3 机制 x 5 缺失率 x 5 种子, 含 Oracle; 文件不存在时给出先跑实验的提示)
 - experiments/results/baselines_raw.csv   (同网格保真度结果, 名义连接用于 fidelity-utility 联合分析)
 
 用法 (仓库根目录): uv run python experiments/analysis/analyze_downstream.py
@@ -22,9 +22,15 @@ import pandas as pd
 from scipy.stats import spearmanr, wilcoxon
 
 RESULTS = ROOT / "experiments" / "results"
-down = pd.read_csv(RESULTS / "downstream_raw.csv")
+_DOWN_PATH = RESULTS / "downstream_raw.csv"
+if not _DOWN_PATH.exists():
+    raise SystemExit(f"结果文件不存在: {_DOWN_PATH}\n先运行 experiments/run_downstream.py (或 run_all.py) 生成结果。")
+down = pd.read_csv(_DOWN_PATH)
 down = down[down["status"] == "ok"].copy()
-fid = pd.read_csv(RESULTS / "baselines_raw.csv")
+_FID_PATH = RESULTS / "baselines_raw.csv"
+if not _FID_PATH.exists():
+    raise SystemExit(f"结果文件不存在: {_FID_PATH}\n先运行 experiments/run_baselines.py (或 run_all.py) 生成结果。")
+fid = pd.read_csv(_FID_PATH)
 fid = fid[fid["status"] == "ok"].copy()
 
 DS_ORDER = ["Adult", "Credit", "Bank", "Heart", "Australian",
