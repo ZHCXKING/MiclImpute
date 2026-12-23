@@ -1,0 +1,430 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\newcommand{\X}{\mathbf{X}}
+\newcommand{\Xm}{\mathbf{X}_{\mathrm{mis}}}
+\newcommand{\Xo}{\mathbf{X}_{\mathrm{obs}}}
+\newcommand{\M}{\mathbf{M}}
+\newcommand{\U}{\mathbf{U}}
+\newcommand{\E}{\mathbb{E}}
+
+\title{MICL: Multi-View Imputation Contrastive Learning\\for Mixed-Type Tabular Data}
+\author{Anonymous Authors}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Missing values are pervasive in tabular data, which routinely mix numerical
+and categorical features and exhibit missingness under a variety of
+mechanisms. Most deep imputers either learn a single deterministic completion
+or model the joint distribution generatively, and they rarely exploit the
+fact that several heterogeneous imputation procedures can be run on the same
+incomplete matrix to expose \emph{where} they agree and disagree. We present
+MICL (Multi-view Imputation Contrastive Learning), a framework that, for each
+incomplete matrix, first constructs $K$ prior completed views with diverse
+base imputers and quantifies cell-level disagreement across views. A
+per-feature tokenized Transformer backbone then fuses each view together with
+its observation mask and disagreement signal. Training combines three terms:
+(1) reconstruction of randomly re-masked observed cells, (2) a consensus loss
+that aligns predictions on originally missing cells with the cross-view
+aggregate, weighted per cell by $\exp(-U)$ and, for categorical columns, by
+double-masking holdout estimates of each view's per-column reliability, and
+(3) a variance-weighted cross-view contrastive loss. At inference, predictions
+are averaged over views, which also yields cell-wise uncertainty estimates
+(cross-view standard deviation for numerical cells and predictive entropy for
+categorical cells). The design is deliberately modular: the view generators,
+consensus aggregator, and reliability weighting can each be strengthened or
+ablated independently.
+\end{abstract}
+
+\noindent\textbf{Keywords:} missing data imputation; tabular data;
+contrastive learning; multi-view learning; uncertainty quantification
+
+\section{Introduction}
+
+Tabular data remains the dominant representation in domains such as finance,
+healthcare, and public administration, yet missing values are the norm rather
+than the exception. Unlike images or text, tables mix numerical and
+categorical features whose semantics, scales, and cardinalities differ
+sharply, and missingness may be completely at random, at random given the
+observed entries, or not at random given the missing values themselves
+\cite{rubin1987,littlerubin2002}. An imputer must therefore handle
+heterogeneous types, operate without complete training rows, and ideally
+report \emph{how much it trusts} each filled cell.
+
+Classical approaches fill missing entries by conditional modelling:
+chained-equation regression \cite{vanbuuren2010} and random-forest iteration
+\cite{stekhoven2012} remain strong, especially on small data, and modern
+iterative frameworks automate per-column model selection
+\cite{jarrett2022}. Deep generative models---adversarial
+\cite{yoon2018}, variational \cite{mattei2019}, optimal-transport
+\cite{muzellec2020}, and diffusion-based \cite{zheng2022,zhang2024,zhou2025}
+---instead learn a joint distribution and sample completions from it, which
+is attractive for distributional fidelity but often costly and sensitive to
+sampling design. Masked autoencoders take a third route: randomly re-mask
+observed entries and learn to reconstruct them \cite{he2022,du2024}, an idea
+that copy-masking variants extend by reusing empirical missingness patterns
+\cite{gorla2025}.
+
+Our starting observation is methodological. Given one incomplete matrix,
+several inexpensive imputers can each produce a complete ``opinion'' of the
+missing entries. Where strong heterogeneous imputers agree, the consensus is
+a trustworthy anchor; where they disagree, the cell is intrinsically harder
+and should be trusted less, and its uncertainty should be reported.
+Contrastive learning across these views can further stabilize the shared
+representation. MICL operationalizes this view: heterogeneous prior views and
+their disagreement are inputs and supervisory signals to a single neural
+imputer, rather than being ensembled post hoc.
+
+Our contributions are:
+\begin{itemize}
+  \item a multi-view formulation of tabular imputation in which $K$
+        heterogeneous completions and a cell-wise disagreement matrix are
+        constructed before learning and consumed by the model as explicit
+        conditioning signals;
+  \item an uncertainty-weighted consensus objective: numerical views are
+        pooled by a robust median and categorical views by a soft empirical
+        distribution, both weighted by $\exp(-U)$, with an annealing schedule
+        that first anchors and then relaxes the consensus pull;
+  \item a categorical view-reliability weighting estimated by a
+        double-masking holdout (CatW): each view's per-column accuracy on
+        artificially hidden observed cells determines how much its vote counts
+        in consensus training and in probability aggregation at inference;
+  \item a variance-weighted cross-view InfoNCE term that treats different
+        views of the same row as positives while down-weighting high-variance
+        (high-disagreement) rows, plus cell-wise uncertainty outputs obtained
+        for free from the view ensemble.
+\end{itemize}
+
+\section{Related Work}
+
+\paragraph{Iterative and classical methods.}
+MICE \cite{vanbuuren2010} alternates conditional regressions column by
+column; MissForest \cite{stekhoven2012} replaces the regressions with random
+forests and is particularly robust for mixed types and nonlinearities.
+HyperImpute \cite{jarrett2022} generalizes this paradigm by automatically
+configuring column-wise learners and hyperparameters. These methods are
+strong baselines and, in MICL, natural sources of prior views.
+
+\paragraph{Deep generative and diffusion imputers.}
+GAIN \cite{yoon2018} trains a generator against a hint-conditioned
+discriminator; MIWAE \cite{mattei2019} maximizes an importance-weighted
+variational bound on the observed entries; OTImpute \cite{muzellec2020}
+matches distributions of random batches via optimal transport. Diffusion
+approach\-es---TabCSDI \cite{zheng2022}, DiffPuter \cite{zhang2024}, and the
+deterministic DDIM variant MissDDIM \cite{zhou2025}---model conditional
+distributions by iterative denoising or EM-style alternation and tend to
+excel at distributional metrics, at considerably higher training and
+sampling cost. MICL is complementary: it is a discriminative point imputer
+that borrows diversity from classical views rather than from a generative
+process over the data.
+
+\paragraph{Masked modelling and contrastive tabular learning.}
+Masked autoencoders \cite{he2022} and their tabular adaptation ReMasker
+\cite{du2024} learn missingness-invariant representations by reconstructing
+re-masked observed entries. SimpDM \cite{liu2024} adds self-supervised
+alignment to a diffusion backbone, and CACTI \cite{gorla2025} replaces
+uniform masking with median-truncated copy masking sampled from empirical
+missingness patterns. Per-feature tokenization designs such as the FT-\allowbreak
+Transformer \cite{gorishniy2021} motivate our token encoder. MICL shares the
+re-masking principle but trains on multiple heterogeneous completions of the
+same matrix, turning view multiplicity---rather than a single mask
+distribution---into the contrastive signal.
+
+\section{Method}
+
+\subsection{Problem setup and encoding}
+
+Let $\X\in\mathbb{R}^{n\times d}$ denote a complete table with numerical and
+categorical columns, and let $\M\in\{0,1\}^{n\times d}$ be the observation
+mask ($M_{ij}=1$ if entry $X_{ij}$ is observed). The learner sees
+$\Xo=\X\odot\M$ (with unobserved entries replaced by a missing code) and must
+produce $\Xm$ for the $M_{ij}=0$ cells. We encode the table with a type-aware
+coder fitted on observed training entries: numerical columns are z-scored
+using observed mean and standard deviation (missing values remain missing);
+categorical categories are mapped to integers $1,\dots,V_j$ per column $j$,
+with $0$ reserved for missing or unseen categories. All learning below takes
+place in this encoded space; predictions are decoded back afterwards.
+Columns are never imputed from a target: when a downstream label exists it
+is excluded from the imputation inputs to prevent leakage.
+
+\subsection{Heterogeneous prior views and disagreement}
+
+MICL first builds $K$ completed views
+$\X^{(1)},\dots,\X^{(K)}$ of the same incomplete matrix. Each view is produced
+by a different base imputer fitted on the masked training matrix---in our
+default configuration, Bayesian-ridge chained equations with posterior
+sampling (MICE-NB), GPU extra-trees chained equations (MICE-RF), and a
+GPU $k$-nearest-neighbour imputer ($K=3$, ``hetero''). Alternative view
+families (same-family posterior samples, bootstrap refits, row-wise mixtures
+of two completions, or noise perturbations) are supported by the same
+interface; ablation selects among them. All views preserve observed cells
+exactly.
+
+The views induce a cell-wise disagreement matrix $\U$ defined only on missing
+cells (observed cells have $U_{ij}=0$): for numerical columns, $U_{ij}$ is the
+standard deviation across views in encoded space; for categorical columns,
+it is the entropy of the empirical distribution of view predictions. $U$ is
+provided to the network as an input and used to weight the consensus loss.
+
+\subsection{Per-feature tokenization and backbone}
+
+Each row is tokenized feature by feature.
+A numerical feature $j$ receives the token
+\begin{equation}
+  t_j \;=\; w_j\, x_j + b_j \;+\; \mathrm{MLP}_{\mathrm{gate}}([m_j, u_j]),
+\end{equation}
+with per-feature parameters $w_j,b_j$ and a shared gate MLP over the mask and
+disagreement scalars---a design aligned with the per-feature linear encoding
+of ReMasker \cite{du2024} but augmented with explicit mask and uncertainty
+inputs. A categorical feature is embedded through a single shared embedding
+table indexed by (column offset + code), fused with its disagreement scalar
+by a shared linear layer. A Transformer encoder (pre-norm, GELU; default
+64 dimensions, 3 layers, 2 heads) aggregates context across feature tokens.
+Three heads follow: a numerical regression head, a categorical head with
+per-column weights summed over a padded vocabulary (logit 0 and padding are
+masked out and can never be predicted), and a projection head producing the
+row embedding $z$ used by the contrastive loss.
+
+\subsection{Training objectives}
+
+Training batches fuse the $K$ views into a single $(K\cdot B)$ forward pass.
+For each view we draw a uniform re-mask over observed cells (rate
+$\rho=0.4$); re-masked cells are zeroed in the input and excluded from the
+mask signal. Three losses are summed.
+
+\paragraph{Reconstruction (\emph{rec}).}
+On re-masked observed cells, numerical predictions are penalized by MSE and
+categorical predictions by cross-entropy against the view's own values
+(observed cells coincide with the truth). This is the standard masked-\allowbreak
+autoencoding signal \cite{he2022,du2024}.
+
+\paragraph{Consensus (\emph{cons}).}
+On originally missing cells, each view's prediction is pulled toward the
+cross-view aggregate, weighted by $e^{-U_{ij}}$ so that consensual cells
+anchor strongly and contested cells weakly. For numerical columns the target
+is the per-cell median across views (robust to a single outlying view); for
+categorical columns it is the soft cross-entropy against the empirical view
+distribution. The consensus coefficient $\lambda_{\mathrm{cons}}$ is annealed
+linearly from $0.5$ to $0.1$ over training: the model first learns the
+consensus anchor, then gradually trusts the reconstruction signal to refine
+beyond it. \emph{CatW reliability weighting} further weights categorical
+views per column: we hide a fraction ($0.25$) of observed categorical cells,
+refit temporary views on the doubly masked matrix, measure each view's
+holdout accuracy $a_{j,v}$ per column $j$, and set
+$w_{j,v}\propto\exp(a_{j,v}/\tau)$ with $\tau=0.10$. The same weights enter
+the categorical consensus loss and inference-time probability aggregation.
+
+\paragraph{Contrastive (\emph{cl}).}
+Same-row projections from different views form positive pairs in an InfoNCE
+loss \cite{chen2020}; row weights $w_i\propto\exp(-\mathrm{Var}_v z_{i,v})$,
+normalized to mean one, down-weight rows whose views disagree in
+representation space. The coefficient is $\lambda_{\mathrm{cl}}=0.1$ and the
+temperature is $0.1$.
+
+\subsection{Inference and uncertainty}
+
+At inference each prior view is forwarded once without re-masking.
+Numerical predictions are averaged over views; categorical probabilities
+(already reliability-weighted) are averaged and decoded by argmax. The view
+ensemble directly yields uncertainty: the cross-view standard deviation
+(rescaled to the original units) for numerical cells and the entropy of the
+mean predictive distribution for categorical cells; observed cells receive
+no uncertainty value. Unseen test categories encode to the missing token and
+are imputed like any other missing cell.
+
+\subsection{Implementation details}
+
+Table~\ref{tab:hyper} lists the default configuration. Optimization uses
+AdamW with gradient clipping; by default no internal validation split is held
+out and the full epoch budget is used, because early stopping on small
+internal splits proved too noisy to be useful in our development ablations.
+Training enables TF32 matmul inside the training loop only (restoring the
+global flag on exit), and all variants are forwarded as one fused batch;
+neither changes the loss algebra.
+
+\begin{table}[t]
+\centering
+\caption{Default MICL configuration.}
+\label{tab:hyper}
+\begin{tabular}{ll}
+\toprule
+Component & Setting \\
+\midrule
+Views & hetero, $K=3$ (MICE-NB, MICE-RF, KNN) \\
+Backbone & $d_{\mathrm{model}}=64$, 3 layers, 2 heads, dropout 0.1 \\
+Re-mask rate $\rho$ & 0.4 \\
+Loss weights & $\lambda_{\mathrm{rec}}=1.0$, $\lambda_{\mathrm{cons}}=0.5\to0.1$, $\lambda_{\mathrm{cl}}=0.1$ \\
+Consensus aggregate & median (numerical) / weighted soft vote (categorical) \\
+CatW holdout / temperature & 0.25 / 0.10 \\
+InfoNCE temperature & 0.1 \\
+Optimizer & AdamW, lr $10^{-3}$, batch 256, 150 epochs, clip 5.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth,height=0.72\textheight,keepaspectratio]{figures/micl_v31_architecture.pdf}
+\caption{MICL overview: heterogeneous prior views and their disagreement $U$
+feed a per-feature tokenized Transformer; training combines re-masked
+reconstruction, uncertainty-weighted consensus (with CatW reliability
+weighting), and variance-weighted cross-view contrastive learning. Inference
+averages per-view predictions and reports cross-view uncertainty.}
+\label{fig:arch}
+\end{figure}
+
+\section{Experiments}
+% TODO: experimental section intentionally left blank in this draft.
+% Planned content: datasets and protocol, fidelity metrics (NRMSE/MAE,
+% Accuracy/F1, WD/TV), downstream utility, ablations of views/consensus/
+% contrastive/CatW, missing-rate and mechanism sensitivity, uncertainty
+% calibration, runtime analysis. No results are claimed yet.
+
+\section{Discussion and Limitations}
+
+MICL's quality is bounded by its prior views: if all base imputers share a
+systematic bias (for instance under strong MNAR self-masking), the consensus
+anchor inherits it, mitigated---but not eliminated---by annealing the
+consensus weight and by the reconstruction term. The median aggregator is
+robust to single-view outliers at $K=3$ but cannot express per-column view
+quality for numerical columns the way CatW does for categorical ones.
+MICL produces point imputations with ensemble-derived uncertainty rather
+than samples from a learned joint distribution, so distributional metrics
+may favour multi-sample diffusion methods even when point metrics favour
+MICL. Finally, view generation and $K$ forward passes multiply inference
+cost relative to a single-pass imputer, an acceptable trade-off in
+offline imputation settings but a consideration for latency-critical use.
+
+\section{Conclusion}
+
+We presented MICL, which turns a set of heterogeneous completions of an
+incomplete table---and their pattern of agreement---into the central
+training signal for a tokenized Transformer imputer, via disagreement-weighted
+consensus, per-column categorical reliability weighting, and variance-weighted
+cross-view contrastive learning. The framework is modular in its view
+generators and aggregators, and its view ensemble provides cell-wise
+uncertainty at no extra cost. Empirical evaluation is deferred to the
+experiments section of the final version.
+
+\begin{thebibliography}{19}
+
+\bibitem{rubin1987}
+D.~B. Rubin.
+\newblock \emph{Multiple Imputation for Nonresponse in Surveys}.
+\newblock Wiley, 1987.
+
+\bibitem{littlerubin2002}
+R.~J.~A. Little and D.~B. Rubin.
+\newblock \emph{Statistical Analysis with Missing Data}, 2nd edition.
+\newblock Wiley, 2002.
+
+\bibitem{vanbuuren2010}
+S.~van Buuren and K.~Groothuis-Oudshoorn.
+\newblock mice: Multivariate imputation by chained equations in R.
+\newblock \emph{Journal of Statistical Software}, 45(3), 2010.
+
+\bibitem{stekhoven2012}
+D.~J. Stekhoven and P.~B\"uhlmann.
+\newblock MissForest---non-parametric missing value imputation for
+  mixed-type data.
+\newblock \emph{Bioinformatics}, 28(1):112--118, 2012.
+
+\bibitem{jarrett2022}
+D.~Jarrett, B.~Cebere, T.~Liu, A.~Curth, and M.~van der Schaar.
+\newblock HyperImpute: Generalized iterative imputation with automatic
+  model selection.
+\newblock In \emph{International Conference on Machine Learning}, 2022.
+
+\bibitem{yoon2018}
+J.~Yoon, J.~Jordon, and M.~van der Schaar.
+\newblock GAIN: Missing data imputation using generative adversarial nets.
+\newblock In \emph{International Conference on Machine Learning}, 2018.
+
+\bibitem{mattei2019}
+P.-A. Mattei and J.~Frellsen.
+\newblock MIWAE: Deep generative modelling and imputation of incomplete
+  data sets.
+\newblock In \emph{International Conference on Machine Learning}, 2019.
+
+\bibitem{muzellec2020}
+B.~Muzellec, J.~Josse, Y.~Boyer, and M.~Cuturi.
+\newblock Missing data imputation using optimal transport.
+\newblock In \emph{International Conference on Machine Learning}, 2020.
+
+\bibitem{zheng2022}
+S.~Zheng and N.~Charoenphakdee.
+\newblock Diffusion models for missing value imputation in tabular data.
+\newblock In \emph{NeurIPS Workshop on Table Representation Learning}, 2022.
+(arXiv:2210.17128)
+
+\bibitem{zhang2024}
+H.~Zhang, L.~Fang, and P.~S. Yu.
+\newblock Unleashing the potential of diffusion models for incomplete data
+  imputation.
+\newblock In \emph{International Conference on Learning Representations}, 2024.
+(arXiv:2405.20690)
+
+\bibitem{zhou2025}
+Y.~Zhou, M.~R.~Bouadjenek, and S.~Aryal.
+\newblock MissDDIM: Deterministic and efficient conditional diffusion for
+  tabular data imputation.
+\newblock In \emph{ACM International Conference on Information and Knowledge
+  Management (CIKM)}, 2025.
+
+\bibitem{he2022}
+K.~He, X.~Chen, S.~Xie, Y.~Li, P.~Doll\'ar, and R.~Girshick.
+\newblock Masked autoencoders are scalable vision learners.
+\newblock In \emph{Computer Vision and Pattern Recognition}, 2022.
+
+\bibitem{du2024}
+T.~Du, L.~Melis, and T.~Wang.
+\newblock ReMasker: Imputing tabular data with masked autoencoding.
+\newblock In \emph{International Conference on Learning Representations}, 2024.
+
+\bibitem{liu2024}
+Y.~Liu, T.~Ajanthan, H.~Husain, and V.~Nguyen.
+\newblock Self-supervision improves diffusion models for tabular data
+  imputation.
+\newblock In \emph{ACM International Conference on Information and Knowledge
+  Management (CIKM)}, 2024. (arXiv:2407.18013)
+
+\bibitem{gorla2025}
+A.~Gorla, R.~Wang, Z.~Liu, U.~An, and S.~Sankararaman.
+\newblock CACTI: Leveraging copy masking and contextual information to
+  improve tabular data imputation.
+\newblock In \emph{International Conference on Machine Learning}, 2025.
+
+\bibitem{gorishniy2021}
+Y.~Gorishniy, I.~Rubachev, V.~Khrulkov, and A.~Babenko.
+\newblock Revisiting deep learning models for tabular data.
+\newblock In \emph{Neural Information Processing Systems}, 2021.
+
+\bibitem{vaswani2017}
+A.~Vaswani et al.
+\newblock Attention is all you need.
+\newblock In \emph{Neural Information Processing Systems}, 2017.
+
+\bibitem{chen2020}
+T.~Chen, S.~Kornblith, M.~Norouzi, and G.~Hinton.
+\newblock A simple framework for contrastive learning of visual
+  representations.
+\newblock In \emph{International Conference on Machine Learning}, 2020.
+
+\bibitem{ipsen2021}
+N.~B.~Ipsen, P.-A. Mattei, and J.~Frellsen.
+\newblock notMIWAE: Deep generative modelling with missing not at random
+  data.
+\newblock In \emph{International Conference on Machine Learning}, 2021.
+
+\end{thebibliography}
+
+\end{document}

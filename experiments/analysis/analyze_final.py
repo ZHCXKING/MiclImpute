@@ -4,7 +4,9 @@ v3.1 正式结果最终分析: 全局头条 / 配对显著性 / v3->v3.1 逐数�
 
 数据:
 - experiments/results/baselines_raw.csv            (主表只取缺失率 0.3: 全量重跑后 2100 行 = 13 基线 x 150 + MICL v3.1 x 150, 全方法 wd/tv 覆盖; 第 6 节按机制 x 缺失率(0.1-0.5)另行汇总敏感性; 重跑完成前的旧 12 方法文件同样可运行, 缺失方法自动跳过)
-- experiments/results/baselines_raw_micl_v3_backup.csv (v3 MICL 150 行, 消融对照)
+- v3 对照 (CatW 消融): 优先 `baselines_raw_micl_v3_backup.csv` 历史备份档; 该档已删除时
+  回退读取 `ablation_raw.csv` 的 `no_catw` 配置 (= v3, 当前实现的同代码配对, 取 0.3 切片);
+  两者皆无时第 3 节与校准对照自动跳过, 不报错。
 
 用法 (仓库根目录): uv run python experiments/analysis/analyze_final.py
 """
@@ -27,8 +29,23 @@ df = df[df["status"] == "ok"].copy()
 df_all = df.copy()
 if "ratio" in df.columns:  # 主表 (第 1-5 节) 只使用正式缺失率 0.3; 其余缺失率仅供第 6 节敏感性
     df = df[np.isclose(df["ratio"].astype(float), 0.3)].copy()
-v3 = pd.read_csv(RESULTS / "baselines_raw_micl_v3_backup.csv")
-v3 = v3[v3["status"] == "ok"].copy()
+# v3 对照 (CatW 消融) 的自适应来源: 历史备份档 -> 消融网格 no_catw (同代码配对) -> 跳过
+V3_PATH = RESULTS / "baselines_raw_micl_v3_backup.csv"
+if V3_PATH.exists():
+    v3 = pd.read_csv(V3_PATH)
+    v3 = v3[v3["status"] == "ok"].copy()
+    v3_src = "backup csv"
+else:
+    _abl_path = RESULTS / "ablation_raw.csv"
+    if _abl_path.exists():
+        v3 = pd.read_csv(_abl_path)
+        v3 = v3[(v3["status"] == "ok") & (v3["config"] == "no_catw")].copy()
+        if "ratio" in v3.columns:
+            v3 = v3[np.isclose(v3["ratio"].astype(float), 0.3)]
+        v3_src = "ablation no_catw (ratio 0.3)"
+    else:
+        v3 = pd.DataFrame()
+        v3_src = "none"
 
 DS_ORDER = ["Adult", "Credit", "Bank", "Heart", "Australian",
             "Abalone", "Letter", "Breast", "Wine", "Spam"]
@@ -92,18 +109,21 @@ for opp in ["MIWAE", "MICE_RF", "ReMasker", "OTImpute", "KNN", "MICE_NB", "GAIN"
 
 # %%
 # 3. v3 -> v3.1 逐数据集消融
-print("\n=== v3 -> v3.1 per-dataset (15-run means) ===")
-cols = ["nrmse", "f1", "accuracy", "unc_spearman_cat"]
-for ds in DS_ORDER:
-    a = v3[v3["dataset"] == ds]
-    b = df[(df["dataset"] == ds) & (df["method"] == "MICL")]
-    if not len(b):
-        continue
-    line = f"{ds:11s}"
-    for c in cols:
-        va, vb = a[c].mean(), b[c].mean()
-        line += f"  {c[:8]}:{va:.3f}->{vb:.3f}({vb - va:+.3f})"
-    print(line)
+print(f"\n=== v3 -> v3.1 per-dataset (15-run means) [v3 source: {v3_src}] ===")
+if len(v3):
+    cols = ["nrmse", "f1", "accuracy", "unc_spearman_cat"]
+    for ds in DS_ORDER:
+        a = v3[v3["dataset"] == ds]
+        b = df[(df["dataset"] == ds) & (df["method"] == "MICL")]
+        if not len(b) or not len(a):
+            continue
+        line = f"{ds:11s}"
+        for c in cols:
+            va, vb = a[c].mean(), b[c].mean()
+            line += f"  {c[:8]}:{va:.3f}->{vb:.3f}({vb - va:+.3f})"
+        print(line)
+else:
+    print("  (v3 对照数据缺失: 备份档已删除且 ablation_raw.csv 尚未生成, 跳过)")
 
 # %%
 # 4. #1 盘点
@@ -152,8 +172,11 @@ for mech in MECHS:
 
 micl_new = df[df["method"] == "MICL"]
 print("\n=== uncertainty calibration v3 -> v3.1 ===")
-for c in ["unc_spearman_num", "unc_spearman_cat"]:
-    print(f"  {c}: {v3[c].mean():.3f} -> {micl_new[c].mean():.3f} ({micl_new[c].mean() - v3[c].mean():+.3f})")
+if len(v3):
+    for c in ["unc_spearman_num", "unc_spearman_cat"]:
+        print(f"  {c}: {v3[c].mean():.3f} -> {micl_new[c].mean():.3f} ({micl_new[c].mean() - v3[c].mean():+.3f})")
+else:
+    print("  (v3 对照数据缺失, 跳过)")
 
 # %%
 # 6. 缺失率敏感性 (每种机制 x 每个缺失率单独成行; 主表 0.3 与此处 0.3 行同源可对照)

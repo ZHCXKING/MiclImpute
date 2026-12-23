@@ -26,7 +26,6 @@ experiments/results/ 逐条追加的可续跑结果 CSV
 figures/             MICL v3.1 架构图（html/pdf）
 Baseline_Model_Paper/ 基线与相关工作参考论文
 smoke_test.py        全管线快速自检
-run_formal_benchmark.bat  14 方法正式网格一键启动（可重复点击续跑）
 ```
 
 基线共 12 个 `BASELINES`：Median、Mode、Zero、KNN、MICE_NB、MICE_RF、GAIN、MIWAE、OTImpute、ReMasker、DiffPuter、MissDDIM；另有 `Mean`、`MissForest` 作为工厂别名。正式网格 14 方法 = 12 基线 + Mean + MICL。实现细节：KNN 与 MICE_RF 链内回归器为 GPU 版 PyTorch 复刻（与 sklearn 对齐），DiffPuter/MissDDIM 为扩散类基线（采用基准可行的轻量默认超参）。
@@ -56,13 +55,12 @@ uv run python experiments/run_all.py            # 加 --dry-run 只打印命令�
 # 保真度基准（三个脚本无参数运行即各自的正式全网格，MICL 已含在默认方法集内）
 uv run python experiments/run_baselines.py --smoke            # Heart 单点冒烟
 uv run python experiments/run_baselines.py --quick            # 子采样 4000 行 + 40 epoch 趋势快查
-uv run python experiments/run_baselines.py --methods MICL     # 只跑主模型全网格（约 1.2–1.4 h）
+uv run python experiments/run_baselines.py --methods MICL     # 只跑主模型全网格（单缺失率约 4 h）
 uv run python experiments/run_baselines.py --summary-only     # 基于已有 CSV 输出排名
-run_formal_benchmark.bat                                      # 14 方法 × 5 种子正式网格（2100 行，约 31 h，可续跑）
 
 # 下游效用与消融（同协议、结果可按数据集/机制/比率/种子 joined 分析）
 uv run python experiments/run_downstream.py --seeds 0 1 2 3 4
-uv run python experiments/run_ablation.py                     # 9 配置 × 3 种子，与 v31_full 配对
+uv run python experiments/run_ablation.py                     # 9 配置 × 5 缺失率 × 5 种子全因子，与 v31_full 配对
 
 # 论文表格（全局头条、配对 Wilcoxon、#1 盘点、校准 / 下游主表、Oracle 保持率）
 uv run python experiments/analysis/analyze_final.py

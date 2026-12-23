@@ -175,7 +175,7 @@
   <div class="arrow"><div class="tag">backprop</div><div class="shaft"></div><div class="head"></div></div>
 
   <div class="stage c-red wide">
-    <div class="stage-title t-red">STEP 5 · 训练目标（每 batch · 每视图 v = 1..K 各前向一次）</div>
+    <div class="stage-title t-red">STEP 5 · 训练目标（每 batch · K 视图拼为单批 (K·B) 一次前向，逐视图逻辑等价）</div>
     <div class="grid3-loss">
       <div class="box c-red">λ<sub>rec</sub> · 重掩码重构<br><small>均匀掩 40% 观测格<br>数值 MSE + 类别 CE</small></div>
       <div class="box c-red">λ<sub>cons</sub>(t) · 共识对齐<br><small>退火 0.5 → 0.1 · exp(−U) 逐格加权<br>数值 → 视图 median 锚点<br>类别 → CatW 加权软 CE 投票</small></div>
@@ -199,7 +199,7 @@
   </div>
   <div class="footnote">
     MICL v3.1 = v3（hetero K=3 视图 + median 共识 + λ 退火 + InfoNCE）+ CatW<br>
-    配套文件：micl_v31_architecture.mmd（mermaid 源）· make_arch_figure.py（PNG 版）· 本文件（HTML 版）
+    配套文件：本文件（HTML 版）· micl_v31_architecture.pdf（单页 PDF 版，由本文件打印导出）
   </div>
 </div>
 </body>
